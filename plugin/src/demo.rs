@@ -2,7 +2,7 @@
 //! read once, and the audio thread plays them through the instrument. The player lives
 //! outside the instrument, so a demo keeps playing while the instrument is rebuilt.
 
-use piano_engine::midi::{lead_notes_by_flight, read_midi_file, MidiEvent};
+use piano_engine::midi::{lead_notes_by_flight, parse_midi, read_midi_file, MidiEvent};
 use piano_engine::midi_velocity_to_hammer_speed;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -14,7 +14,55 @@ pub struct Demo {
     pub seconds: f64,
 }
 
-/// Optional external collection. There is no compile-time, bundled-resource or CWD lookup.
+const BUILTIN_DEMOS: &[(&str, &str, &[u8])] = &[
+    (
+        "Midnight Felt · Jazz Ballad in Eb",
+        "Original Bill Evans-inspired solo jazz ballad with rootless voicings and sustain pedaling.",
+        include_bytes!("../../assets/demos/01-midnight-felt-ballad.mid"),
+    ),
+    (
+        "St. James Infirmary · Late-Night Blues",
+        "Traditional 1928 jazz standard (public domain) arranged for smoky solo blues piano.",
+        include_bytes!("../../assets/demos/02-st-james-infirmary.mid"),
+    ),
+    (
+        "After You’ve Gone (1918) · Swing Piano",
+        "Turner Layton’s 1918 jazz standard (public domain) with walking bass and swung eighths.",
+        include_bytes!("../../assets/demos/03-after-youve-gone-swing.mid"),
+    ),
+    (
+        "Erik Satie — Gymnopédie No. 1",
+        "1888 public-domain waltz in delicate pp–mp touch showcasing quiet felt and sustain bloom.",
+        include_bytes!("../../assets/demos/04-satie-gymnopedie-1.mid"),
+    ),
+    (
+        "J. S. Bach — Prelude in C major (BWV 846)",
+        "Public-domain Mutopia Project edition (Mutopia-2011/09/12-5), flowing arpeggios across the compass.",
+        include_bytes!("../../assets/demos/05-bach-bwv846-prelude.mid"),
+    ),
+];
+
+fn built_in(let_off_m: f64) -> Vec<Demo> {
+    BUILTIN_DEMOS
+        .iter()
+        .filter_map(|&(title, note, bytes)| {
+            let mut events = parse_midi(bytes);
+            if events.is_empty() {
+                return None;
+            }
+            lead_notes_by_flight(&mut events, let_off_m, |v| midi_velocity_to_hammer_speed(v));
+            let seconds = events.last().map_or(0.0, |e| e.seconds);
+            Some(Demo {
+                title: title.into(),
+                note: note.into(),
+                events,
+                seconds,
+            })
+        })
+        .collect()
+}
+
+/// Optional external user collection appended after the built-in demos.
 fn demo_dir() -> Option<PathBuf> {
     select_demo_dir(
         std::env::var_os("FELT_AND_AIR_DEMOS").map(PathBuf::from),
@@ -28,7 +76,9 @@ fn select_demo_dir(override_dir: Option<PathBuf>, support: Option<PathBuf>) -> O
 }
 
 fn load(let_off_m: f64) -> Vec<Demo> {
-    demo_dir().map_or_else(Vec::new, |dir| load_from(&dir, let_off_m))
+    let mut list = demo_dir().map_or_else(Vec::new, |dir| load_from(&dir, let_off_m));
+    list.extend(built_in(let_off_m));
+    list
 }
 fn load_from(dir: &Path, let_off_m: f64) -> Vec<Demo> {
     let Ok(list) = std::fs::read_to_string(dir.join("demos.txt")) else {
@@ -159,5 +209,16 @@ mod tests {
             select_demo_dir(Some(PathBuf::new()), Some(temp.0.clone())),
             Some(temp.0.join("demos"))
         );
+    }
+
+    #[test]
+    fn built_in_demos_parse_cleanly_with_valid_timing() {
+        let demos = built_in(0.002);
+        assert_eq!(demos.len(), 5);
+        for d in &demos {
+            assert!(!d.title.is_empty() && !d.note.is_empty());
+            assert!(d.events.len() >= 60, "{} has too few events: {}", d.title, d.events.len());
+            assert!(d.seconds.is_finite() && d.seconds > 20.0, "{} duration={}", d.title, d.seconds);
+        }
     }
 }

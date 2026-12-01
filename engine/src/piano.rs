@@ -1247,9 +1247,10 @@ impl Piano {
             n.kv = speed / a.ratio;
             n.k_force = ((a.key_mass + n.h_total * a.ratio * a.ratio) * n.kv * n.kv / (2.0 * a.key_at_let_off) + 0.5).clamp(0.6, 40.0);
             if n.has_damper {
-                // Key has already lifted the damper off the strings on its way to let-off; continue upward motion smoothly.
-                n.damper_pos = n.damper_pos.max(0.28);
-                n.damper_vel = n.damper_vel.max(12.0);
+                // At let-off, the key tail has already cleared the damper felt off the string (~0.32);
+                // continue rising smoothly to full lift (1.0) in the Action/Strings visuals.
+                n.damper_pos = n.damper_pos.max(0.32);
+                n.damper_vel = n.damper_vel.max(10.0);
             }
             n.returning = false;
             n.checked = false;
@@ -1317,13 +1318,17 @@ impl Piano {
         self.refresh_damper(ni);
     }
 
-    /// One owner of grounded felt engagement. Key, sustain and sostenuto lifters
-    /// compose here, so releasing one control cannot defeat another's support.
-    /// This gates the existing grounded brake; it is not a finite-mass felt model.
-    fn refresh_damper(&mut self, ni: usize) {
+    /// Single physical owner of string damping: maps continuous `n.damper_pos` (0 = resting,
+    /// 0..0.28 = felt-wire contact/graze zone, 0.28..1.0 = clear in free air) monotonically to `s.damp_target`.
+    fn apply_damper_from_pos(&mut self, ni: usize) {
         let n = &self.notes[ni];
-        let lifted = n.key_down || n.sost || n.ky > self.action.key_at_damper;
-        let target = if lifted { 0.0 } else { self.sh.damp_max * self.pedal_damping };
+        if !n.has_damper {
+            return;
+        }
+        const CONTACT_ZONE: f64 = 0.28;
+        let x = (n.damper_pos / CONTACT_ZONE).clamp(0.0, 1.0);
+        let engage = 1.0 - x * x * (3.0 - 2.0 * x);
+        let target = self.sh.damp_max * engage;
         let (first, total) = (n.first, n.total);
         for i in first..first + total {
             let s = &self.strings()[i];
@@ -1331,6 +1336,10 @@ impl Piano {
             if target < self.sh.damp_max && !s.sideways { self.wake(i); }
             self.strings_mut()[i].damp_target = target;
         }
+    }
+
+    fn refresh_damper(&mut self, ni: usize) {
+        self.apply_damper_from_pos(ni);
     }
 
     pub fn set_sustain(&mut self, down: bool) {
@@ -1398,7 +1407,6 @@ impl Piano {
                     if s.has_damper { s.damp_land = 1.0; }
                 }
             }
-            self.refresh_damper(ni);
         }
     }
 
@@ -1491,14 +1499,26 @@ impl Piano {
 
     /// Physical damper elevation dynamics: lifted smoothly by key tail / sustain tray / sostenuto
     /// and falling under gravity + damper spring back onto the strings when released.
-    fn step_damper(a: &ActionDesign, k: f64, pedal_lift: f64, n: &mut NoteRt) {
+    fn step_damper(a: &ActionDesign, k: f64, pedal_pos: f64, n: &mut NoteRt) {
         if !n.has_damper {
             return;
         }
+        // Key lift clears the 0.28 felt contact zone as soon as ky > key_at_damper!
         let key_lift = if n.key_down {
             1.0
+        } else if n.ky > a.key_at_damper {
+            let frac = ((n.ky - a.key_at_damper) / (a.key_travel - a.key_at_damper).max(1e-5)).clamp(0.0, 1.0);
+            0.30 + 0.70 * frac
         } else {
-            ((n.ky - a.key_at_damper) / (a.key_travel - a.key_at_damper).max(1e-5)).clamp(0.0, 1.0)
+            0.0
+        };
+        // Sustain tray maps 0.34..0.47 pedal graze directly through the 0.0..0.28 felt zone, then 0.47..1.0 into full lift!
+        let pedal_lift = if pedal_pos <= 0.34 {
+            0.0
+        } else if pedal_pos < 0.47 {
+            0.28 * ((pedal_pos - 0.34) / 0.13)
+        } else {
+            0.28 + 0.72 * ((pedal_pos - 0.47) / 0.53).clamp(0.0, 1.0)
         };
         let support = key_lift.max(pedal_lift).max(if n.sost { 1.0 } else { 0.0 });
         if (support - n.damper_pos).abs() < 1e-4 && n.damper_vel.abs() < 1e-3 {
@@ -1507,12 +1527,12 @@ impl Piano {
             return;
         }
         let acc = if support > n.damper_pos {
-            // Key tail / lift tray smoothly accelerates the damper head upward (~22 ms rise).
-            (support - n.damper_pos) * 5400.0 - n.damper_vel * 115.0
+            // Key tail / lift tray smoothly accelerates the damper head upward (~20 ms rise).
+            (support - n.damper_pos) * 5800.0 - n.damper_vel * 118.0
         } else {
-            // Gravity + damper wire spring pulls the damper down (~50 ms fall) with soft felt landing.
-            let felt_brake = if n.damper_pos < 0.18 { 48.0 * (1.0 - n.damper_pos / 0.18) } else { 0.0 };
-            -165.0 - 95.0 * (1.0 - n.damper_pos) - n.damper_vel * (12.0 + felt_brake)
+            // Gravity + damper spring pulls the damper down (~38 ms realistic 8 mm travel) with soft felt landing.
+            let felt_brake = if n.damper_pos < 0.20 { 28.0 * (1.0 - n.damper_pos / 0.20) } else { 0.0 };
+            -1400.0 - 400.0 * (1.0 - n.damper_pos) - n.damper_vel * (16.0 + felt_brake)
         };
         n.damper_vel += k * acc;
         n.damper_pos += k * n.damper_vel;
@@ -1857,7 +1877,7 @@ impl Piano {
                 }
             }
         }
-        let pedal_lift = 1.0 - self.pedal_damping;
+        let pedal_pos = self.pedal_pos;
         for ni in 0..self.notes.len() {
             if self.notes[ni].hammer_active {
                 self.step_hammer(ni);
@@ -1875,27 +1895,13 @@ impl Piano {
                 self.action_observer.return_reference(along0,hy);
             }
             let n = &mut self.notes[ni];
-            let lifted = n.ky > self.action.key_at_damper;
             let prev_dpos = n.damper_pos;
             if n.key_phase == 1 || n.key_phase == 3 || n.returning {
                 Self::step_action(&self.action, k, n, r);
             }
-            Self::step_damper(&self.action, k, pedal_lift, n);
-            let moved_damper = n.damper_pos != prev_dpos;
-            let dpos = n.damper_pos;
-            let (first, total) = (n.first, n.total);
-            if lifted != (n.ky > self.action.key_at_damper) {
-                self.refresh_damper(ni);
-            } else if moved_damper && dpos < 0.28 {
-                // Continuous physical felt engagement as the falling/rising damper traverses the contact zone!
-                let engage = (1.0 - dpos / 0.26).clamp(0.0, 1.0);
-                let target = self.sh.damp_max * engage * engage;
-                for i in first..first + total {
-                    let s = &self.strings()[i];
-                    if !s.has_damper { continue; }
-                    if target < self.sh.damp_max && !s.sideways { self.wake(i); }
-                    self.strings_mut()[i].damp_target = target;
-                }
+            Self::step_damper(&self.action, k, pedal_pos, n);
+            if n.damper_pos != prev_dpos {
+                self.apply_damper_from_pos(ni);
             }
         }
         sh.vb.fetch_xor(1, Ordering::Relaxed);
@@ -2685,7 +2691,7 @@ mod tests {
                         contact = Some((frame + 1) as f64 * p.k);
                         break;
                     }
-                    assert!(p.notes[0].ky > p.action.key_at_damper);
+                    assert!(p.notes[0].ky > p.action.key_at_damper || p.notes[0].damper_pos >= 0.28);
                 }
                 let delay = contact.expect("regulated contact must be reached during real key return");
                 assert!(delay > 0.0 && delay < 0.15);
@@ -2801,6 +2807,7 @@ mod tests {
                         if let Some(q) = &mut legacy {
                             q.note_off(midi, release);
                             q.notes[0].ky = q.notes[0].ky.min(q.action.key_at_damper); // frozen legacy Off assumption
+                            q.notes[0].damper_pos = 0.0;
                             q.refresh_damper(0);
                             assert_eq!(q.strings()[first].damp_target, q.sh.damp_max);
                         }
@@ -2821,7 +2828,7 @@ mod tests {
                             if s.damp_target > 0.0 {
                                 assert!(p.notes[0].ky <= p.action.key_at_damper);
                                 if onset.is_none() { onset = Some(frame); }
-                            } else { assert!(p.notes[0].ky > p.action.key_at_damper); }
+                            } else { assert!(p.notes[0].ky > p.action.key_at_damper || p.notes[0].damper_pos >= 0.28); }
                             if onset.is_some_and(|start| frame >= start + 8) { break; }
                         }
                         let onset = onset.expect("finite key return must reach contact");
