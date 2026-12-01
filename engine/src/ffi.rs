@@ -224,6 +224,8 @@ pub extern "C" fn pp_snapshot_copy(dst: *mut Snapshot, src: *const Snapshot) {
     d.felt_compression_m = s.felt_compression_m;
     d.key_hammer_lift = s.key_hammer_lift;
     d.key_damper_lift = s.key_damper_lift;
+    d.sustain_pos = s.sustain_pos;
+    d.soft_pos = s.soft_pos;
 }
 #[no_mangle]
 pub extern "C" fn pp_snapshot_view(s: *const Snapshot, out: *mut SnapshotView) {

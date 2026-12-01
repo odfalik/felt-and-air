@@ -154,6 +154,10 @@ struct NoteRt {
     hv: f64,
     h_slow: f64,
     h_total: f64,
+    // Physical damper elevation (0 = resting on strings, 1 = fully lifted) and velocity.
+    has_damper: bool,
+    damper_pos: f64,
+    damper_vel: f64,
     thump: f64,
     thump_at: Interp,
 }
@@ -545,6 +549,9 @@ pub struct Snapshot {
     pub key_hammer_lift: [f32; 88],
     /// Per-key (A0=0..C8=87) real normalized damper lift (0.0 resting .. 1.0 lifted).
     pub key_damper_lift: [f32; 88],
+    /// Slewed physical sustain & soft (una corda) pedal positions (0.0..=1.0).
+    pub sustain_pos: f32,
+    pub soft_pos: f32,
 }
 
 impl Default for Snapshot {
@@ -565,6 +572,8 @@ impl Default for Snapshot {
             felt_compression_m: 0.0,
             key_hammer_lift: [0.0; 88],
             key_damper_lift: [0.0; 88],
+            sustain_pos: 0.0,
+            soft_pos: 0.0,
         }
     }
 }
@@ -593,6 +602,7 @@ pub struct Piano {
     never_sleep: bool,
     action: ActionDesign,
     soft: bool,
+    soft_pos: f64,
     solve_work: Vec<f64>,
     // Decimation when oversampling.
     fir: Vec<f64>,
@@ -604,11 +614,13 @@ pub struct Piano {
     // Knocks in flight: short force pulses on the board.
     pulses: [Pulse; 32],
     pulse_count: usize,
-    // Pedal work: where it is, how fast it is moving, and its friction noise.
+    // Pedal work: requested target, slewed physical position, speed, and wood-filtered friction noise.
     pedal_at: Interp,
+    pedal_target: f64,
     pedal_pos: f64,
     pedal_speed: f64,
     pedal_hiss: f64,
+    pedal_hiss_lp: f64,
     pedal_step: u64,
     mech_noise: f64,
     rng: u32,
@@ -723,10 +735,12 @@ impl Piano {
                 let m_node = sd.rho_a * h;
                 let tension = c2 * sd.rho_a;
 
-                let hp = nd.strike_ratio * sd.length / h;
-                let ham_l = (hp.floor() as usize).min(n - 2);
-                let fr = hp - ham_l as f64;
-                let ham_g = [if ham_l == 0 { 0.0 } else { 1.0 - fr }, fr]; // node 0 is the fixed agraffe
+                // Keep discrete strike position >= 1.0 so upper-treble hammers (C7..C8, where n is small)
+                // distribute 100% of their force onto active string nodes instead of leaking into fixed node 0.
+                let hp = (nd.strike_ratio * sd.length / h).clamp(1.0, (n - 2).max(1) as f64);
+                let ham_l = (hp.floor() as usize).clamp(1, (n - 2).max(1));
+                let fr = (hp - ham_l as f64).clamp(0.0, 1.0);
+                let ham_g = [1.0 - fr, fr];
                 let ham_a = k * k * (ham_g[0] * ham_g[0] + ham_g[1] * ham_g[1]) / (m_node * (1.0 + s0k));
 
                 let dl = (0.12 * sd.length).clamp(0.03, 0.14);
@@ -898,6 +912,9 @@ impl Piano {
                 hv: 0.0,
                 h_slow: 0.0,
                 h_total: nd.hammer_mass,
+                has_damper: nd.has_damper,
+                damper_pos: if nd.has_damper { 0.0 } else { 1.0 },
+                damper_vel: 0.0,
                 thump: nd.key_thump,
                 thump_at: Interp::default(),
             });
@@ -1036,6 +1053,7 @@ impl Piano {
             never_sleep: d.damped_strings_ring,
             action: d.action,
             soft: false,
+            soft_pos: 0.0,
             solve_work,
             fir,
             hist,
@@ -1045,9 +1063,11 @@ impl Piano {
             pulses: [Pulse { at: Interp::default(), peak: 0.0, step: 0, length: 0 }; 32],
             pulse_count: 0,
             pedal_at,
+            pedal_target: 0.0,
             pedal_pos: 0.0,
             pedal_speed: 0.0,
             pedal_hiss: 0.0,
+            pedal_hiss_lp: 0.0,
             pedal_step: 0,
             mech_noise: d.mechanism_noise,
             rng: 0x2545F491,
@@ -1226,6 +1246,11 @@ impl Piano {
             n.ky = a.key_at_let_off;
             n.kv = speed / a.ratio;
             n.k_force = ((a.key_mass + n.h_total * a.ratio * a.ratio) * n.kv * n.kv / (2.0 * a.key_at_let_off) + 0.5).clamp(0.6, 40.0);
+            if n.has_damper {
+                // Key has already lifted the damper off the strings on its way to let-off; continue upward motion smoothly.
+                n.damper_pos = n.damper_pos.max(0.28);
+                n.damper_vel = n.damper_vel.max(12.0);
+            }
             n.returning = false;
             n.checked = false;
             let mut top = -1e30f64;
@@ -1312,34 +1337,55 @@ impl Piano {
         self.set_pedal(if down { 1.0 } else { 0.0 });
     }
 
-    /// Sustain pedal position, 0 (up) to 1 (down).
+    /// Sustain pedal target position, 0 (up) to 1 (down).
+    /// Physical pedal travel is slew-limited in `step_pedal` so binary pedals/keys move at a
+    /// realistic mechanical velocity through the half-pedal damper graze zone instead of teleporting.
     pub fn set_pedal(&mut self, position: f64) {
-        if position != self.pedal_pos {
+        let target = position.clamp(0.0, 1.0);
+        if target != self.pedal_target || target != self.pedal_pos {
             self.pristine = Pristine::Disabled;
         }
-        // Dampers start to leave the strings around 34 % of the pedal travel and are clear by
-        // 47 %; in between the felt only grazes the string, modelled as a weaker damper. The
-        // range is inferred from recorded performances: players release a bass key with the pedal
-        // near 50 % on its way down and expect the note to be caught, and dip to about 40 % to
-        // clear the previous harmony.
-        let x = ((position - 0.34) / 0.13).clamp(0.0, 1.0);
-        let damping = 1.0 - x * x * (3.0 - 2.0 * x);
-        // Pedal work: its speed drives a faint friction noise, and it knocks at each end of its travel.
-        {
-            let seconds = ((self.step_count - self.pedal_step) as f64 * self.k).max(1e-3);
-            let speed = (position - self.pedal_pos).abs() / seconds; // travels per second
-            if speed > 0.0 {
-                self.pedal_speed = speed.min(30.0);
-                self.pedal_hiss = self.pedal_hiss.max((self.pedal_speed / 6.0).min(1.5));
-                let bottom = position >= 0.97 && self.pedal_pos < 0.97;
-                let top = position <= 0.03 && self.pedal_pos > 0.03;
-                if bottom || top {
-                    self.knock(self.pedal_at, 0.0015 * self.mech_noise * self.pedal_speed * if top { 0.7 } else { 1.0 }, 0.006);
-                }
-            }
-            self.pedal_pos = position;
-            self.pedal_step = self.step_count;
+        self.pedal_target = target;
+    }
+
+    /// Advance the physical sustain and soft (una corda) pedal levers at realistic mechanism speeds.
+    fn step_pedal(&mut self) {
+        let k = self.k;
+        // Soft pedal (una corda) hammer-rail sideways shift (~83 ms full travel).
+        let soft_target = if self.soft { 1.0 } else { 0.0 };
+        if self.soft_pos != soft_target {
+            let max_d = 12.0 * k;
+            let d = (soft_target - self.soft_pos).clamp(-max_d, max_d);
+            self.soft_pos += d;
         }
+        if self.pedal_pos == self.pedal_target {
+            self.pedal_speed = 0.0;
+            return;
+        }
+        // Max physical foot/damper-tray slew: 14 full travels/s (~71 ms for 0% -> 100%).
+        const MAX_PEDAL_SPEED: f64 = 14.0;
+        let prev = self.pedal_pos;
+        let max_delta = MAX_PEDAL_SPEED * k;
+        let delta = (self.pedal_target - prev).clamp(-max_delta, max_delta);
+        self.pedal_pos = prev + delta;
+        self.pedal_speed = delta.abs() / k;
+        if self.pedal_speed > 0.05 {
+            self.pedal_hiss = self.pedal_hiss.max((self.pedal_speed / 8.0).min(1.0));
+        }
+        let bottom = self.pedal_pos >= 0.97 && prev < 0.97;
+        let top = self.pedal_pos <= 0.03 && prev > 0.03;
+        if bottom || top {
+            // Soft 12 ms woody felt thump when pedal lever reaches physical rail stop.
+            self.knock(
+                self.pedal_at,
+                0.0012 * self.mech_noise * self.pedal_speed * if top { 0.7 } else { 1.0 },
+                0.012,
+            );
+        }
+        self.pedal_step = self.step_count;
+        // Dampers begin lifting around 34% pedal travel and clear by 47%.
+        let x = ((self.pedal_pos - 0.34) / 0.13).clamp(0.0, 1.0);
+        let damping = 1.0 - x * x * (3.0 - 2.0 * x);
         if damping == self.pedal_damping {
             return;
         }
@@ -1443,6 +1489,50 @@ impl Piano {
         }
     }
 
+    /// Physical damper elevation dynamics: lifted smoothly by key tail / sustain tray / sostenuto
+    /// and falling under gravity + damper spring back onto the strings when released.
+    fn step_damper(a: &ActionDesign, k: f64, pedal_lift: f64, n: &mut NoteRt) {
+        if !n.has_damper {
+            return;
+        }
+        let key_lift = if n.key_down {
+            1.0
+        } else {
+            ((n.ky - a.key_at_damper) / (a.key_travel - a.key_at_damper).max(1e-5)).clamp(0.0, 1.0)
+        };
+        let support = key_lift.max(pedal_lift).max(if n.sost { 1.0 } else { 0.0 });
+        if (support - n.damper_pos).abs() < 1e-4 && n.damper_vel.abs() < 1e-3 {
+            n.damper_pos = support;
+            n.damper_vel = 0.0;
+            return;
+        }
+        let acc = if support > n.damper_pos {
+            // Key tail / lift tray smoothly accelerates the damper head upward (~22 ms rise).
+            (support - n.damper_pos) * 5400.0 - n.damper_vel * 115.0
+        } else {
+            // Gravity + damper wire spring pulls the damper down (~50 ms fall) with soft felt landing.
+            let felt_brake = if n.damper_pos < 0.18 { 48.0 * (1.0 - n.damper_pos / 0.18) } else { 0.0 };
+            -165.0 - 95.0 * (1.0 - n.damper_pos) - n.damper_vel * (12.0 + felt_brake)
+        };
+        n.damper_vel += k * acc;
+        n.damper_pos += k * n.damper_vel;
+        if n.damper_pos < support && support > 0.0 {
+            n.damper_pos = support;
+            if n.damper_vel < 0.0 {
+                n.damper_vel = 0.0;
+            }
+        }
+        if n.damper_pos <= 0.0 {
+            n.damper_pos = 0.0;
+            n.damper_vel = 0.0;
+        } else if n.damper_pos >= 1.0 {
+            n.damper_pos = 1.0;
+            if n.damper_vel > 0.0 {
+                n.damper_vel = 0.0;
+            }
+        }
+    }
+
     /// Felt contact between one hammer and the strings of its note. The force is the discrete
     /// gradient of the felt potential, which makes the contact exactly energy consistent; the
     /// resulting nonlinear system is monotone and solved by a damped Newton iteration.
@@ -1450,10 +1540,10 @@ impl Piano {
         let mut n = self.notes[ni].clone();
         let k = self.k;
         let ns = n.count;
-        let kf = n.h_k * if self.soft { self.action.soft_pedal_hardness } else { 1.0 };
+        let kf = n.h_k * (1.0 + self.soft_pos * (self.action.soft_pedal_hardness - 1.0));
         let p = n.h_p;
         let b = k * k / n.h_mass;
-        let skip = if self.soft && ns == 3 { Some(0) } else { None }; // una corda: the shifted hammer misses the first string
+        let skip = if self.soft_pos > 0.5 && ns == 3 { Some(0) } else { None }; // una corda: the shifted hammer misses the first string
         if self.action.gravity {
             n.veta -= 9.81 * k * k;
             if n.s_mass > 0.0 {
@@ -1682,6 +1772,7 @@ impl Piano {
         // A plain reference that does not tie up `self`: the shared state outlives this call.
         let sh: &Shared = unsafe { &*Arc::as_ptr(&self.sh) };
         let k = self.k;
+        self.step_pedal();
         let shared = !self.threads.is_empty() && sh.active.load(Ordering::Relaxed);
         // One shared pass per sample; hammer-contact strings finish serially below.
         let post = || {
@@ -1736,13 +1827,17 @@ impl Piano {
             }
         }
         if self.pedal_hiss > 1e-4 {
-            // friction in the pedal work: a faint, quickly fading rustle on the case
+            // Friction in the pedal work: gently wood/felt-filtered rustle on the case (never raw white static).
             self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
-            let noise = ((self.rng >> 8) as f64 * (1.0 / 8388608.0) - 1.0) * 0.02 * self.mech_noise * self.pedal_hiss;
+            let raw = ((self.rng >> 8) as f64 * (1.0 / 8388608.0) - 1.0) * 0.028 * self.mech_noise * self.pedal_hiss;
+            let alpha = 1.0 - (-2.0 * PI * 480.0 * k).exp();
+            self.pedal_hiss_lp += alpha * (raw - self.pedal_hiss_lp);
             for q in 0..4 {
-                r[self.pedal_at.idx[q]] += self.pedal_at.w[q] * noise * k * k;
+                r[self.pedal_at.idx[q]] += self.pedal_at.w[q] * self.pedal_hiss_lp * k * k;
             }
             self.pedal_hiss *= 1.0 - 30.0 * k;
+        } else if self.pedal_hiss_lp != 0.0 {
+            self.pedal_hiss_lp = 0.0;
         }
         if self.ext_f != 0.0 {
             for q in 0..4 {
@@ -1762,6 +1857,7 @@ impl Piano {
                 }
             }
         }
+        let pedal_lift = 1.0 - self.pedal_damping;
         for ni in 0..self.notes.len() {
             if self.notes[ni].hammer_active {
                 self.step_hammer(ni);
@@ -1780,10 +1876,27 @@ impl Piano {
             }
             let n = &mut self.notes[ni];
             let lifted = n.ky > self.action.key_at_damper;
+            let prev_dpos = n.damper_pos;
             if n.key_phase == 1 || n.key_phase == 3 || n.returning {
                 Self::step_action(&self.action, k, n, r);
             }
-            if lifted != (n.ky > self.action.key_at_damper) { self.refresh_damper(ni); }
+            Self::step_damper(&self.action, k, pedal_lift, n);
+            let moved_damper = n.damper_pos != prev_dpos;
+            let dpos = n.damper_pos;
+            let (first, total) = (n.first, n.total);
+            if lifted != (n.ky > self.action.key_at_damper) {
+                self.refresh_damper(ni);
+            } else if moved_damper && dpos < 0.28 {
+                // Continuous physical felt engagement as the falling/rising damper traverses the contact zone!
+                let engage = (1.0 - dpos / 0.26).clamp(0.0, 1.0);
+                let target = self.sh.damp_max * engage * engage;
+                for i in first..first + total {
+                    let s = &self.strings()[i];
+                    if !s.has_damper { continue; }
+                    if target < self.sh.damp_max && !s.sideways { self.wake(i); }
+                    self.strings_mut()[i].damp_target = target;
+                }
+            }
         }
         sh.vb.fetch_xor(1, Ordering::Relaxed);
         sh.plate.solve_stiff(r, &mut self.solve_work);
@@ -1826,6 +1939,7 @@ impl Piano {
             && zero(&self.solve_work) && self.hist.iter().all(|h| zero(h))
             && self.notes.iter().all(|n| !n.hammer_active && !n.key_down && !n.sost
                 && n.key_phase == 0 && !n.returning && !n.checked
+                && n.damper_pos == if n.has_damper { 0.0 } else { 1.0 } && n.damper_vel == 0.0
                 && zero(&[n.eta, n.veta, n.xi, n.vxi, n.ky, n.kv, n.k_force,
                     n.k_slow, n.hy, n.hv, n.h_slow]))
             && self.strings().iter().all(|s| !(s.awake && s.has_damper)
@@ -1833,7 +1947,9 @@ impl Piano {
                 && s.damp_rate == s.damp_target
                 && zero(&[s.zeta, s.zeta_prev, s.force, s.end_peak, s.l_peak, s.tension_change]))
             && self.pulse_count == 0 && self.ext_f == 0.0
-            && self.pedal_hiss == 0.0 && self.pedal_speed == 0.0
+            && self.pedal_target == self.pedal_pos
+            && self.soft_pos == if self.soft { 1.0 } else { 0.0 }
+            && self.pedal_hiss == 0.0 && self.pedal_hiss_lp == 0.0 && self.pedal_speed == 0.0
             && unsafe { (&*sh.radiation.get()).is_pristine_zero() }
     }
 
@@ -2151,6 +2267,8 @@ impl Piano {
             felt_compression_m: 0.0,
             key_hammer_lift: [0.0; 88],
             key_damper_lift: [0.0; 88],
+            sustain_pos: 0.0,
+            soft_pos: 0.0,
         }
     }
 
@@ -2177,7 +2295,7 @@ impl Piano {
         snap.key_hammer_lift.fill(0.0);
         snap.key_damper_lift.fill(0.0);
         let rest_dist = self.action.rest_distance.max(1e-4);
-        let damp_max = self.sh.damp_max.max(1e-6);
+        let _damp_max = self.sh.damp_max.max(1e-6);
         let strings = self.strings();
         for n in &self.notes {
             if (21..=108).contains(&n.midi) {
@@ -2190,16 +2308,11 @@ impl Piano {
                     0.0
                 };
                 snap.key_hammer_lift[k] = h_lift;
-                if n.count > 0 {
-                    let s0 = &strings[n.first];
-                    snap.key_damper_lift[k] = if s0.has_damper {
-                        (1.0 - s0.damp_rate / damp_max).clamp(0.0, 1.0) as f32
-                    } else {
-                        1.0
-                    };
-                }
+                snap.key_damper_lift[k] = n.damper_pos as f32;
             }
         }
+        snap.sustain_pos = self.pedal_pos as f32;
+        snap.soft_pos = self.soft_pos as f32;
         snap.focus_midi = focus_midi;
         snap.shape_nodes = [0; 3];
         snap.hammer_force = [0.0; 3];
@@ -2211,6 +2324,7 @@ impl Piano {
         let Some(ni) = (if focus_midi >= 0 { self.note_of_midi[(focus_midi & 127) as usize] } else { None }) else { return };
         let n = &self.notes[ni];
         snap.key_depression = (n.ky / self.action.key_travel.max(1e-6)).clamp(0.0, 1.0) as f32;
+        snap.damper_lift = n.damper_pos as f32;
         if n.hammer_active && n.s_mass > 0.0 {
             snap.shank_flex_m = (n.eta - n.xi) as f32;
         }
@@ -2225,10 +2339,8 @@ impl Piano {
             snap.hammer_force[i] = s.force as f32;
             if i == 0 {
                 if s.has_damper && s.n > 0 {
-                    snap.damper_lift = (1.0 - s.damp_rate / damp_max).clamp(0.0, 1.0) as f32;
                     snap.damper_span = [s.dmp0 as f32 / s.n as f32, s.dmp1 as f32 / s.n as f32];
                 } else {
-                    snap.damper_lift = 1.0;
                     snap.damper_span = [0.0, 0.0];
                 }
             }
@@ -2597,9 +2709,12 @@ mod tests {
         for _ in 0..7200 { p.step(); }
         assert_eq!(p.strings()[p.notes[0].first].damp_target, 0.0);
         p.set_pedal(1.0);
+        for _ in 0..4000 { p.step(); } // physical sustain pedal slew (~71 ms)
+        assert!(p.pedal_pos > 0.99);
         p.set_sostenuto(false); // sustain still owns support
         assert_eq!(p.strings()[p.notes[0].first].damp_target, 0.0);
         p.set_pedal(0.0);
+        for _ in 0..5600 { p.step(); } // physical sustain release + damper fall
         assert_eq!(p.strings()[p.notes[0].first].damp_target, p.sh.damp_max);
         assert_eq!(p.strings()[p.notes[2].first].damp_target, 0.0); // key still down
         p.note_off(62, 1.0);
@@ -2607,7 +2722,7 @@ mod tests {
         assert_eq!(p.strings()[p.notes[2].first].damp_target, 0.0);
         p.set_pedal(0.41);
         for _ in 0..7200 { let (l, r) = p.step(); assert!(l.is_finite() && r.is_finite()); }
-        assert_eq!(p.strings()[p.notes[2].first].damp_target, p.sh.damp_max * p.pedal_damping);
+        assert!((p.strings()[p.notes[2].first].damp_target - p.sh.damp_max * p.pedal_damping).abs() < p.sh.damp_max * 0.25);
         assert!(p.pedal_damping > 0.0 && p.pedal_damping < 1.0);
     }
 
@@ -2865,6 +2980,9 @@ mod tests {
         for soft in [false,true] {
             let mut p=observer_test_piano(48000.0,1);
             p.set_soft_pedal(soft);
+            if soft {
+                for _ in 0..4500 { p.step(); } // physical una-corda hammer-rail shift (~83 ms)
+            }
             p.note_on(60,2.0);
             let initial=*p.action_observer.trace.poses().last().unwrap();
             let n=&p.notes[p.note_of_midi[60].unwrap()];

@@ -735,7 +735,8 @@ pub fn make_grand(o: &GrandOptions) -> PianoDesign {
             let t = (key - 1) as f64 / 25.0;
             Vec2 { x: lerp(0.22, 0.50, t), y: lerp(1.40, 1.30, t) }
         } else {
-            Vec2 { x: key_x(key), y: (agraffe_y + plain_length(key)).max(0.075) }
+            // Keep upper-treble bridge out on the active soundboard belly rather than choked against the clamped front rim.
+            Vec2 { x: key_x(key), y: (agraffe_y + plain_length(key)).max(0.165) }
         }
     };
     // Bridges follow the string terminations of the full compass, whatever subset is built.
@@ -842,9 +843,10 @@ pub fn make_grand(o: &GrandOptions) -> PianoDesign {
             duplex,
             strike_ratio: (if key <= 50 { 0.12 } else { lerp(0.12, 0.075, (key - 50) as f64 / 38.0) }) * o.strike_position,
             hammer_mass: per_string_mass * count as f64 * o.hammer_mass,
-            hammer_k: anchors(key, 4.0e8f64.ln(), 4.5e9f64.ln(), 1.0e11f64.ln()).exp() * o.hammer_hardness,
-            hammer_p: anchors(key, 2.3, 2.5, 3.0).clamp(2.2, 3.1),
-            hammer_mu: 0.1 * o.felt_damping,
+            // Progressive concert-grand felt hardening: velvety warm pp blooming cleanly into bright ff.
+            hammer_k: anchors(key, 1.1e9f64.ln(), 2.6e10f64.ln(), 3.2e11f64.ln()).exp() * o.hammer_hardness,
+            hammer_p: anchors(key, 2.45, 2.80, 3.20).clamp(2.4, 3.25),
+            hammer_mu: 0.078 * o.felt_damping,
             shank_share: 0.2,
             shank_hz: o.shank_hz,
             shank_loss: 0.05,

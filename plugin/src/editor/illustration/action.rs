@@ -478,7 +478,6 @@ impl ActionIllustration {
         ui: &mut Ui,
         snap: &Snapshot,
         options: &GrandOptions,
-        soft_pedal: bool,
         active: &str,
         size: Vec2,
     ) -> Response {
@@ -508,8 +507,9 @@ impl ActionIllustration {
             rect.center().x - 460.0 * scale,
             rect.top() + 26.0 + (rect.height() - 44.0 - scene_h * scale) * 0.48,
         );
-        // Una corda (soft pedal) physically shifts the hammer rail sideways so felt strikes 2 of 3 wires!
-        let una_shift = if soft_pedal { vec2(7.0 * scale, 2.5 * scale) } else { Vec2::ZERO };
+        // Real physical Una Corda (soft pedal) hammer-rail sideways glide (0.0..=1.0 from engine `soft_pos`!)
+        let soft_pos = snap.soft_pos.clamp(0.0, 1.0);
+        let una_shift = vec2(8.0 * scale * soft_pos, 2.8 * scale * soft_pos);
         let to_screen = |pt: Pos2| -> Pos2 { pos2(origin.x + pt.x * scale, origin.y + pt.y * scale) };
         let to_hammer_screen = |pt: Pos2| -> Pos2 { to_screen(pt) + una_shift };
 
@@ -625,13 +625,11 @@ impl ActionIllustration {
 
         for i in 0..wire_count {
             let base_y = to_screen(pos2(CROWN.x, CROWN.y - 3.0 - i as f32 * 5.0)).y;
-            let skipped = soft_pedal && wire_count == 3 && i == 2;
+            let skip_fade = if wire_count == 3 && i == 2 { 1.0 - 0.68 * soft_pos } else { 1.0 };
             let col = if part == Part::String {
                 EDGE
-            } else if skipped {
-                WIRE_COLORS[i.min(2)].gamma_multiply(0.32)
             } else {
-                WIRE_COLORS[i.min(2)]
+                WIRE_COLORS[i.min(2)].gamma_multiply(skip_fade)
             };
             let n = snap.shape_nodes[i];
             if snap.focus_midi >= 21 && n >= 2 {
@@ -823,13 +821,13 @@ impl ActionIllustration {
         let pivot_scr = to_hammer_screen(PIVOT);
         p.circle_filled(pivot_scr, (4.8 * scale).max(3.2), EDGE);
         p.circle_stroke(pivot_scr, (4.8 * scale).max(3.2), Stroke::new(1.0, SIDE));
-        if soft_pedal {
+        if soft_pos > 0.05 {
             p.text(
                 pos2(rect.right() - 14.0, rect.top() + 12.0),
                 Align2::RIGHT_TOP,
-                "Una corda · shifted",
+                format!("Una corda {:.0}%", soft_pos * 100.0),
                 FontId::proportional(10.5),
-                AMBER,
+                AMBER.gamma_multiply(0.45 + 0.55 * soft_pos),
             );
         }
 

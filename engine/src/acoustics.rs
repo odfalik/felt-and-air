@@ -308,6 +308,12 @@ pub struct Radiation {
     ring_shadow: [Vec<f64>; 2],
     head_lp: [f64; 2],
     head_lp_coef: f64,
+    // Physical lid-aperture diffraction shadowing (0.0 at >=38 deg full stick, 1.0 at 0 deg closed).
+    lid_shadow: f64,
+    lid_gain: f64,
+    lid_lp_coef: f64,
+    lid_lp: [f64; 2],
+    lid_lp2: [f64; 2],
     patch_ptr: Vec<usize>,
     patch_node: Vec<usize>,
     patch_acc: Vec<f64>,
@@ -458,6 +464,18 @@ impl Radiation {
         let mut images = 0usize;
         rad.binaural = room.binaural_head;
         rad.head_lp_coef = 1.0 - (-2.0 * PI * 1400.0 / fs).exp();
+        // Physical lid-aperture diffraction: closed lid (0 deg) shadows high frequencies around the
+        // solid wooden case (~460 Hz diffraction cutoff); opens smoothly through 18 deg short stick
+        // to full open projection at 38 deg+ (exact bypass at 38 deg default).
+        let closed = (1.0 - d.lid.angle_deg / 38.0).clamp(0.0, 1.0);
+        rad.lid_shadow = closed * 0.88;
+        rad.lid_gain = if d.lid.angle_deg <= 38.0 {
+            1.0 - 0.34 * closed
+        } else {
+            1.0 + 0.14 * ((d.lid.angle_deg - 38.0) / 22.0).clamp(0.0, 1.0)
+        };
+        let f_lid = 460.0 + 1800.0 * (1.0 - closed) * (1.0 - closed);
+        rad.lid_lp_coef = 1.0 - (-2.0 * PI * f_lid / fs).exp();
         // Outward unit normal for each ear (left ear points toward ear[0]-ear[1], right opposite).
         let ear_axis = [d.ears[1].x - d.ears[0].x, d.ears[1].y - d.ears[0].y, d.ears[1].z - d.ears[0].z];
         let ear_axis_len = (ear_axis[0] * ear_axis[0] + ear_axis[1] * ear_axis[1] + ear_axis[2] * ear_axis[2]).sqrt().max(1e-6);
@@ -744,6 +762,8 @@ impl Radiation {
         self.ring.iter().all(|s| zero(s))
             && self.ring_shadow.iter().all(|s| zero(s))
             && zero(&self.head_lp)
+            && zero(&self.lid_lp)
+            && zero(&self.lid_lp2)
             && self.line.iter().all(|s| zero(s))
             && zero(&self.patch_acc) && zero(&self.patch_vel) && zero(&self.air_force)
             && self.vel_hist.iter().chain(&self.acc_hist).all(|&v| v == 0.0)
@@ -886,6 +906,17 @@ impl Radiation {
             let (l, rr) = self.reverb_tick(total);
             left += l;
             right += rr;
+        }
+        if self.lid_shadow > 1e-6 || (self.lid_gain - 1.0).abs() > 1e-6 {
+            let c = self.lid_lp_coef;
+            let w = self.lid_shadow;
+            let g = self.lid_gain;
+            self.lid_lp[0] += c * (left - self.lid_lp[0]);
+            self.lid_lp2[0] += c * (self.lid_lp[0] - self.lid_lp2[0]);
+            self.lid_lp[1] += c * (right - self.lid_lp[1]);
+            self.lid_lp2[1] += c * (self.lid_lp[1] - self.lid_lp2[1]);
+            left = ((1.0 - w) * left + w * self.lid_lp2[0]) * g;
+            right = ((1.0 - w) * right + w * self.lid_lp2[1]) * g;
         }
         (left, right)
     }

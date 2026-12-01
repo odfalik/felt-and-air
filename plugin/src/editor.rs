@@ -497,12 +497,10 @@ impl State {
                             0 => room_view::paint(self, ui, setter, canvas_size),
                             1 => {
                                 let opts = self.params.options();
-                                let soft = self.shared.soft.load(Ordering::Relaxed);
                                 self.action_art.paint(
                                     ui,
                                     &self.snap,
                                     &opts,
-                                    soft,
                                     PARAMS[self.active_param].name,
                                     canvas_size,
                                 );
@@ -1042,10 +1040,15 @@ impl State {
         }
     }
     fn keyboard(&mut self, ui: &mut Ui) {
+        let sustain_pct = if self.view.is_some() {
+            (self.snap.sustain_pos * 100.0).round() as u32
+        } else {
+            (self.shared.sustain.load(Ordering::Relaxed) as f32 / 127.0 * 100.0).round() as u32
+        };
         ui.horizontal(|ui| {
             for (text, event, on) in [
                 (
-                    format!("Sustain {}%",(self.shared.sustain.load(Ordering::Relaxed) as f32/127.0*100.0).round() as u32),
+                    format!("Sustain {sustain_pct}%"),
                     Input::Sustain(
                         if self.shared.sustain.load(Ordering::Relaxed) > 0 {
                             0.0
