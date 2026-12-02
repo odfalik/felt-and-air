@@ -47,6 +47,36 @@ fn detents_for(p: &EngineParam) -> &'static [Detent] {
         "Wall skew" => &[
             Detent { value: 0.0, title: "Square walls (0%)", note: "Un-skewed orthogonal walls." },
         ],
+        "Thickness" => &[
+            Detent { value: 6.0, title: "Thin · 6 mm", note: "A lighter board that bends more easily." },
+            Detent { value: 8.0, title: "Reference · 8 mm", note: "The thickness of the reference spruce board." },
+            Detent { value: 10.0, title: "Thick · 10 mm", note: "Adds mass and resists bending." },
+        ],
+        "Loss factor" => &[
+            Detent { value: 1.0, title: "Low loss · 1%", note: "The spruce keeps vibrating longer." },
+            Detent { value: 2.0, title: "Reference · 2%", note: "The reference amount of loss in the wood." },
+            Detent { value: 4.0, title: "High loss · 4%", note: "More vibration is absorbed within the board." },
+        ],
+        "Rib height" => &[
+            Detent { value: 16.0, title: "Low · 16 mm", note: "Shallower ribs add less stiffness across the grain." },
+            Detent { value: 22.0, title: "Reference · 22 mm", note: "Nominal height before each rib tapers toward the rim." },
+            Detent { value: 30.0, title: "Tall · 30 mm", note: "Deeper ribs resist bending more strongly." },
+        ],
+        "Rib spacing" => &[
+            Detent { value: 100.0, title: "Close · 100 mm", note: "More ribs fit across the board." },
+            Detent { value: 125.0, title: "Reference · 125 mm", note: "Reference distance between neighbouring ribs." },
+            Detent { value: 170.0, title: "Wide · 170 mm", note: "Leaves longer stretches of spruce between ribs." },
+        ],
+        "Crown radius" => &[
+            Detent { value: 10.0, title: "Pronounced crown · 10 m", note: "A smaller radius makes a deeper arch." },
+            Detent { value: 18.0, title: "Reference crown · 18 m", note: "The shallow dome of the reference board." },
+            Detent { value: 50.0, title: "Shallow crown · 50 m", note: "A larger radius brings the board closer to flat." },
+        ],
+        "Bridge height" => &[
+            Detent { value: 25.0, title: "Low · 25 mm", note: "A shorter bridge gives sideways string motion a shorter lever." },
+            Detent { value: 34.0, title: "Reference · 34 mm", note: "Height of the reference hardwood bridge." },
+            Detent { value: 45.0, title: "High · 45 mm", note: "A taller bridge adds leverage and mass." },
+        ],
         "Rim grip" => &[
             Detent { value: 0.0, title: "Free edge (0%)", note: "Simply supported soundboard rim; edge free to tilt." },
             Detent { value: 0.5, title: "Semi-clamped (50%)", note: "Moderate perimeter restraint." },
@@ -58,7 +88,8 @@ fn detents_for(p: &EngineParam) -> &'static [Detent] {
         ],
         "Unison detune" => &[
             Detent { value: 0.0, title: "Pure unison (0 ct)", note: "Zero detuning between wires of a note (no beating)." },
-            Detent { value: 0.6, title: "Concert grand (0.6 ct)", note: "Subtle singing concert-tuner unison bloom." },
+            Detent { value: 0.2, title: "Close unison (0.2 ct)", note: "Tighter tuning keeps more body in a softly held note." },
+            Detent { value: 0.6, title: "Open unison (0.6 ct)", note: "More shimmer as the wires drift in and out of phase." },
             Detent { value: 4.5, title: "Honky-tonk (4.5 ct)", note: "Wide saloon detuning with pronounced beating." },
         ],
         "Felt hardness" | "Hammer mass" | "Felt damping" | "Strike point" | "Action knocks"
@@ -72,21 +103,14 @@ fn detents_for(p: &EngineParam) -> &'static [Detent] {
 pub(super) fn control_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(CARD_BG)
-        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .stroke(Stroke::new(0.75, CARD_BORDER))
         .corner_radius(7.0)
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_min_width((ui.available_width() - 2.0).max(60.0));
-            ui.horizontal(|ui| {
-                let (dot_r, _) = ui.allocate_exact_size(vec2(5.0, 5.0), Sense::hover());
-                ui.painter().circle_filled(dot_r.center(), 2.1, AMBER.gamma_multiply(0.85));
-                ui.label(
-                    RichText::new(title)
-                        .size(10.0)
-                        .strong()
-                        .color(Color32::from_rgb(166, 174, 178)),
-                );
-            });
+            let mut heading=title.to_ascii_lowercase();
+            if let Some(first)=heading.get_mut(..1) { first.make_ascii_uppercase(); }
+            ui.label(RichText::new(heading).text_style(TextStyle::Body).strong().color(MUTED));
             ui.add_space(5.0);
             body(ui);
         });
@@ -116,6 +140,11 @@ fn from_norm(t: f32, p: &EngineParam) -> f32 {
     }
 }
 
+// Paint-only interpolation: host gestures and model values always remain immediate.
+fn displayed_norm(ctx: &Context, id: Id, target: f32) -> f32 {
+    ctx.animate_value_with_time(id.with("painted-norm"),target,0.12)
+}
+
 /// Renders one tactile rotary knob cell with hoverable/clickable magnetic detent ticks around the rim.
 pub(super) fn rotary_knob_cell(
     ui: &mut Ui,
@@ -126,6 +155,7 @@ pub(super) fn rotary_knob_cell(
     help: &str,
     cell_width: f32,
     active: bool,
+    mut constrain: impl FnMut(f32)->f32,
     preset: &mut String,
 ) -> bool {
     let mut interacted = false;
@@ -136,7 +166,8 @@ pub(super) fn rotary_knob_cell(
         |ui| {
             ui.set_max_width(cell_width);
             let dial_size = 40.0;
-            let (rect, response) = ui.allocate_exact_size(vec2(dial_size, dial_size), Sense::drag());
+            // Include the rim in the response; never claim raw pointer clicks through popups.
+            let (rect, response) = ui.allocate_exact_size(vec2(dial_size + 10., dial_size + 10.), Sense::click_and_drag());
             response.widget_info(|| WidgetInfo::slider(ui.is_enabled(), param.value() as f64, label));
 
             // Check if pointer is hovering one of the rim detent dots first so detent tooltips take priority!
@@ -148,7 +179,7 @@ pub(super) fn rotary_knob_cell(
             let sweep = std::f32::consts::PI * 1.5;
 
             let mut hovered_detent: Option<usize> = None;
-            if let Some(ptr) = ui.ctx().pointer_hover_pos() {
+            if let Some(ptr) = response.hover_pos() {
                 let mut best_d = 6.5f32;
                 for (di, det) in detents.iter().enumerate() {
                     let dn = to_norm(det.value, p);
@@ -184,9 +215,9 @@ pub(super) fn rotary_knob_cell(
             }
             // Click directly on a hovered rim detent dot to snap cleanly!
             if let Some(di) = hovered_detent {
-                if ui.input(|i| i.pointer.primary_clicked()) {
-                    set_number(setter, param, detents[di].value);
-                    *preset = "Custom settings".into();
+                if response.clicked_by(PointerButton::Primary) && (param.value()-detents[di].value).abs()>1e-6 {
+                    set_number(setter, param, constrain(detents[di].value));
+                    *preset = "Custom setup".into();
                     interacted = true;
                 }
             }
@@ -197,8 +228,8 @@ pub(super) fn rotary_knob_cell(
                     let step = if ui.input(|i| i.modifiers.shift) { 0.005 } else { 0.025 };
                     let cur = to_norm(param.value(), p);
                     let next = from_norm(cur + if inc { step } else { -step }, p);
-                    set_number(setter, param, next);
-                    *preset = "Custom settings".into();
+                    set_number(setter, param, constrain(next));
+                    *preset = "Custom setup".into();
                 }
             }
             // Track raw virtual drag position in egui temp data so magnetic detents feel smooth & escapable!
@@ -229,8 +260,10 @@ pub(super) fn rotary_knob_cell(
                             }
                         }
                     }
-                    setter.set_parameter(param, out_val);
-                    *preset = "Custom settings".into();
+                    let bounded=constrain(out_val);
+                    if bounded!=out_val {ui.ctx().data_mut(|d|d.insert_temp(raw_id,to_norm(bounded,p)));}
+                    setter.set_parameter(param, bounded);
+                    *preset = "Custom setup".into();
                 }
             }
             if response.drag_stopped() {
@@ -238,17 +271,16 @@ pub(super) fn rotary_knob_cell(
                 setter.end_set_parameter(param);
             }
             if hovered_detent.is_none()
-                && response.hovered()
-                && ui.input(|i| i.pointer.button_double_clicked(PointerButton::Primary))
+                && response.double_clicked_by(PointerButton::Primary)
             {
-                set_number(setter, param, param.default_plain_value());
-                *preset = "Custom settings".into();
+                set_number(setter, param, constrain(param.default_plain_value()));
+                *preset = "Custom setup".into();
                 interacted = true;
             }
 
             // Paint tactile rotary dial + rim detent dots
             let painter = ui.painter();
-            let norm = to_norm(param.value(), p);
+            let norm = displayed_norm(ui.ctx(),response.id,to_norm(param.value(), p));
             let hovered = response.hovered() || response.dragged() || hovered_detent.is_some();
 
             let arc_pts = |t0: f32, t1: f32, r: f32, steps: usize| -> Vec<Pos2> {
@@ -261,7 +293,7 @@ pub(super) fn rotary_knob_cell(
             };
 
             // Recessed background arc
-            painter.add(Shape::line(arc_pts(0.0, 1.0, outer_r, 28), Stroke::new(2.3, TRACK_BG)));
+            painter.add(Shape::line(arc_pts(0.0, 1.0, outer_r, 28), Stroke::new(2.0, TRACK_BG)));
 
             // Active amber arc (from center for bipolar params, else from 0)
             let bipolar = p.lo < 0.0 && p.hi > 0.0;
@@ -274,7 +306,7 @@ pub(super) fn rotary_knob_cell(
             if (a1 - a0).abs() > 0.004 {
                 painter.add(Shape::line(
                     arc_pts(a0, a1, outer_r, 24),
-                    Stroke::new(2.5, if hovered || active { AMBER } else { AMBER.gamma_multiply(0.86) }),
+                    Stroke::new(2.0, if hovered || active { AMBER } else { AMBER.gamma_multiply(0.86) }),
                 ));
             }
 
@@ -293,7 +325,7 @@ pub(super) fn rotary_knob_cell(
                 };
                 painter.circle_filled(dp, r_dot, col);
                 if is_hov {
-                    painter.circle_stroke(dp, 4.6, Stroke::new(0.9, AMBER.gamma_multiply(0.65)));
+                    painter.circle_stroke(dp, 4.6, Stroke::new(0.75, AMBER.gamma_multiply(0.65)));
                 }
             }
 
@@ -303,7 +335,7 @@ pub(super) fn rotary_knob_cell(
                 center,
                 inner_r,
                 Stroke::new(
-                    1.0,
+                    0.75,
                     if hovered || active {
                         AMBER.gamma_multiply(0.75)
                     } else {
@@ -316,7 +348,7 @@ pub(super) fn rotary_knob_cell(
             let needle_ang = start_ang + sweep * norm;
             let p_in = pos2(center.x + inner_r * 0.28 * needle_ang.cos(), center.y + inner_r * 0.28 * needle_ang.sin());
             let p_out = pos2(center.x + inner_r * 0.84 * needle_ang.cos(), center.y + inner_r * 0.84 * needle_ang.sin());
-            painter.line_segment([p_in, p_out], Stroke::new(1.8, if hovered || active { AMBER } else { Color32::from_rgb(230, 228, 214) }));
+            painter.line_segment([p_in, p_out], Stroke::new(2.0, if hovered || active { AMBER } else { Color32::from_rgb(230, 228, 214) }));
 
             // Compact label + value + tiny factory reset
             ui.add_space(2.0);
@@ -324,7 +356,7 @@ pub(super) fn rotary_knob_cell(
             ui.add(
                 Label::new(
                     RichText::new(short_lbl)
-                        .size(10.5)
+                        .text_style(TextStyle::Small)
                         .color(if hovered || active { Color32::from_rgb(236, 234, 222) } else { Color32::from_rgb(196, 200, 198) }),
                 )
                 .truncate(),
@@ -335,14 +367,10 @@ pub(super) fn rotary_knob_cell(
                 ui.spacing_mut().item_spacing.x = 3.0;
                 ui.label(
                     RichText::new(guide::value(p, param.value() as f64))
-                        .monospace()
-                        .size(10.0)
+                        .text_style(TextStyle::Monospace)
                         .color(AMBER),
                 );
-                if default_reset(ui, setter, param, guide::value(p, param.default_plain_value() as f64)) {
-                    *preset = "Custom settings".into();
-                    interacted = true;
-                }
+
             });
         },
     );
@@ -360,12 +388,38 @@ fn short_label(label: &str) -> &str {
         "Bridge downbearing" => "Downbearing",
         "Hammer strike angle" => "Strike angle",
         "Distance between ribs" => "Rib spacing",
-        "Soundboard crown" => "Board crown",
-        "Soundboard rim clamping" => "Rim clamping",
         "Piano left / right" => "Piano X",
         "Piano front / back" => "Piano Y",
         "Listener left / right" => "Listener X",
         "Listener front / back" => "Listener Y",
         _ => label,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn soundboard_knobs_have_described_landmarks_including_reference() {
+        for p in PARAMS.iter().filter(|p|p.tab==3 && p.kind==piano_engine::params::Kind::Slider) {
+            let marks=detents_for(p); assert!(marks.len()>=3,"{}",p.name);
+            assert!(marks.iter().any(|d|((p.get)(&GrandOptions::default()) as f32-d.value).abs()<1e-5));
+            assert!(marks.iter().all(|d| d.value>=p.lo as f32 && d.value<=p.hi as f32 && !d.note.is_empty()));
+        }
+    }
+    #[test]
+    fn painted_knob_reading_moves_continuously_without_changing_its_target() {
+        let ctx=Context::default();
+        let mut observed=Vec::new();
+        for frame in 0..30 {
+            let target=if frame<3 { 0.0 } else { 1.0 };
+            let _=ctx.run(RawInput { time: Some(frame as f64/60.0), ..Default::default() }, |ctx| {
+                observed.push(displayed_norm(ctx,Id::new("actual-knob-paint"),target));
+            });
+        }
+        assert_eq!(observed[0],0.0);
+        assert_eq!(observed[29],1.0);
+        assert!(observed.windows(2).all(|v| v[0]<=v[1]));
+        assert!(observed.iter().any(|v| *v>0.0 && *v<1.0));
     }
 }

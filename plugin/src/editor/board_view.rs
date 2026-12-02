@@ -1,322 +1,257 @@
-//! Unified Soundboard visual: combines the live simulated displacement heatmap with
-//! overlaid spruce ribs, rim clamping geometry, crown contour cues, and clearly labeled
-//! active string-to-bridge drive pins in one cohesive canvas.
+//! A spruce soundboard lit by a slow envelope of real vibration energy, with ribs,
+//! crown, rim and bridges in the same instrument view.
 
 use super::*;
 use piano_engine::design::point_in_polygon;
 
-const RIB_WOOD: Color32 = Color32::from_rgb(174, 146, 102);
-const BRIDGE_WOOD: Color32 = Color32::from_rgb(208, 198, 178);
 
-/// Clip a 2D line segment (p0 -> p1) against a convex/simple polygon via dense sampling,
-/// returning visible sub-segments inside the soundboard outline.
-fn clip_line_to_board(poly: &[Point], p0: Point, p1: Point) -> Vec<(Point, Point)> {
-    let steps = 48;
-    let mut segs = Vec::new();
-    let mut start: Option<Point> = None;
-    let mut prev = p0;
-    for k in 0..=steps {
-        let t = k as f64 / steps as f64;
-        let q = Point {
-            x: p0.x + (p1.x - p0.x) * t,
-            y: p0.y + (p1.y - p0.y) * t,
-        };
-        if point_in_polygon(poly, q) {
-            if start.is_none() {
-                start = Some(q);
-            }
-            prev = q;
-        } else if let Some(s) = start.take() {
-            segs.push((s, prev));
+/// A true slice along the spruce grain, crossing the ribs below and bridges above.
+struct BoardSection { origin: Point, direction: Point, lo: f64, hi: f64 }
+impl BoardSection {
+    fn new(outline: &[Point], grain: f64) -> Self {
+        let bounds = |coordinate: fn(&Point) -> f64| outline.iter().map(coordinate).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo,hi),v| (lo.min(v),hi.max(v)));
+        let (x0,x1) = bounds(|p| p.x);
+        let (y0,y1) = bounds(|p| p.y);
+        let mut section = Self { origin: Point { x: (x0+x1)*0.5, y: (y0+y1)*0.5 }, direction: Point { x: grain.cos(), y: grain.sin() }, lo: f64::INFINITY, hi: f64::NEG_INFINITY };
+        for (&a,&b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+            if let Some(t) = section.crossing(a,b) { section.lo=section.lo.min(t); section.hi=section.hi.max(t); }
+        }
+        section
+    }
+    fn crossing(&self, a: Point, b: Point) -> Option<f64> {
+        let normal = |q: Point| -(q.x-self.origin.x)*self.direction.y+(q.y-self.origin.y)*self.direction.x;
+        let (a_n,b_n) = (normal(a),normal(b));
+        if a_n*b_n > 0.0 || (a_n-b_n).abs() < 1e-12 { return None; }
+        let u = a_n/(a_n-b_n);
+        let q = Point { x: a.x+u*(b.x-a.x)-self.origin.x, y: a.y+u*(b.y-a.y)-self.origin.y };
+        Some(q.x*self.direction.x+q.y*self.direction.y)
+    }
+}
+fn crown_height(x: f64, half_span: f64, radius: f64) -> f64 {
+    if radius <= 0.0 { return 0.0; }
+    (radius*radius-x*x).max(0.0).sqrt()-(radius*radius-half_span*half_span).max(0.0).sqrt()
+}
+
+/// A display envelope of squared, real board/string readings. It changes light only,
+/// never engine geometry, force, or motion. One 200 ms time constant at any display rate.
+#[derive(Clone, Default)]
+struct BoardGlow {
+    generation: u64,
+    at: f64,
+    nodes: Vec<f32>,
+    strings: Vec<f32>,
+}
+impl BoardGlow {
+    fn update(&mut self, generation: u64, board: &[f32], strings: &[f32], now: f64) {
+        let reset = self.generation != generation || self.nodes.len() != board.len() || self.strings.len() != strings.len();
+        let dt = if reset { 1.0 / 60.0 } else { (now - self.at).max(0.0) as f32 };
+        if reset {
+            self.nodes = vec![0.0; board.len()];
+            self.strings = vec![0.0; strings.len()];
+        }
+        self.generation = generation;
+        self.at = now;
+        let alpha = 1.0 - (-dt / 0.2).exp();
+        for (energy, sample) in self.nodes.iter_mut().zip(board).chain(self.strings.iter_mut().zip(strings)) {
+            *energy += alpha * (sample * sample - *energy);
         }
     }
-    if let Some(s) = start {
-        segs.push((s, prev));
+}
+const BOARD_LIGHT: Color32 = Color32::from_rgb(255, 228, 147);
+fn light(energy: f32, amplitude: f32) -> f32 { 1.0 - (-energy / (amplitude * amplitude)).exp() }
+
+/// The real board's energy is interpolated spatially; opposite phases cannot cancel the
+/// light. Fixed exposure preserves quiet/loud differences instead of auto-normalizing.
+pub(super) fn update_texture(state: &mut State, ctx: &Context) {
+    let Some(v) = state.view.clone() else { return };
+    let now = ctx.input(|i| i.time);
+    let grain = v.grain_angle;
+    let image = ctx.data_mut(|data| {
+        let envelope = data.get_temp_mut_or_default::<BoardGlow>(Id::new("board:energy"));
+        envelope.update(v.generation, &state.snap.board, &state.snap.string_level, now);
+        state.board_scale = envelope.nodes.iter().copied().fold(0.0_f32, f32::max).sqrt();
+        let wood = [91u8, 65, 44]; // unlit spruce in shadow; reserve the light tones for motion
+        let glow = BOARD_LIGHT.to_array();
+        let colors = v.pixels.iter().enumerate().map(|(pixel, (indices, weights))| {
+            let energy = (0..4).map(|k| envelope.nodes.get(indices[k] as usize).copied().unwrap_or(0.0) * weights[k]).sum();
+            let amount = light(energy, 1.4e-6).sqrt();
+            let x = v.min.x + (v.max.x-v.min.x) * ((pixel % v.width) as f64+0.5) / v.width as f64;
+            let y = v.max.y - (v.max.y-v.min.y) * ((pixel / v.width) as f64+0.5) / v.height as f64;
+            let across_grain = -x*grain.sin()+y*grain.cos();
+            let shade = 1.0 + 0.025 * (across_grain*850.0).sin() + 0.01 * (across_grain*1630.0).sin();
+            let channel = |k: usize| ((wood[k] as f32 * shade as f32)*(1.0-amount)+glow[k] as f32*amount).round() as u8;
+            Color32::from_rgba_unmultiplied(channel(0), channel(1), channel(2), 211)
+        }).collect();
+        ColorImage { size: [v.width, v.height], pixels: colors }
+    });
+    if let Some(t) = &mut state.texture { t.set(image, TextureOptions::LINEAR); }
+    else { state.texture = Some(ctx.load_texture("board", image, TextureOptions::LINEAR)); }
+}
+
+fn beam(p: &Painter, a: Pos2, b: Pos2, width: f32, color: Color32) {
+    let d = (b-a).normalized();
+    let n = vec2(-d.y,d.x) * width * 0.5;
+    kit::solid(p, &[a-n,b-n,b+n,a+n], color.gamma_multiply(0.8), 0.65);
+    p.line_segment([a+n*0.5,b+n*0.5], Stroke::new(width*0.2, color));
+}
+
+fn section_mesh(section: &BoardSection, rect: Rect, thickness: f64, radius: f64) -> epaint::Mesh {
+    let scale = (rect.width()-12.0) / (section.hi-section.lo) as f32;
+    let mid = (section.hi+section.lo)*0.5;
+    let half = (section.hi-section.lo)*0.5;
+    let mut mesh = epaint::Mesh::default();
+    for i in 0..=32 {
+        let t = section.lo+(section.hi-section.lo)*i as f64/32.0;
+        let x = rect.left()+6.0+(t-section.lo) as f32*scale;
+        let top = rect.center().y+8.0-crown_height(t-mid,half,radius) as f32*scale;
+        mesh.colored_vertex(pos2(x,top),kit::SPRUCE);
+        mesh.colored_vertex(pos2(x,top+thickness as f32*scale),kit::SPRUCE.gamma_multiply(0.62));
     }
-    segs
+    for i in 0..32 { mesh.add_triangle(2*i,2*i+1,2*i+2); mesh.add_triangle(2*i+1,2*i+3,2*i+2); }
+    mesh
+}
+
+fn paint_section(p: &Painter, rect: Rect, v: &BoardView, section: &BoardSection) {
+    let scale = (rect.width()-12.0) / (section.hi-section.lo) as f32;
+    let half = (section.hi-section.lo)*0.5;
+    let mid = (section.hi+section.lo)*0.5;
+    let to = |t: f64, z: f64| pos2(rect.left()+6.0+(t-section.lo) as f32*scale, rect.center().y+8.0-z as f32*scale);
+    let timber = |t: f64, width: f64, bottom: f64, height: f64, color: Color32| {
+        let r = Rect::from_two_pos(to(t-width*0.5,bottom+height),to(t+width*0.5,bottom));
+        kit::solid(p,&[r.left_top(),r.right_top(),r.right_bottom(),r.left_bottom()],color.gamma_multiply(0.78),0.65);
+        p.rect_filled(Rect::from_min_size(r.min,vec2(r.width(),r.height()*0.2)),0.0,color);
+    };
+    for &(a,b,height) in &v.ribs {
+        if let Some(t) = section.crossing(a,b) {
+            let top = crown_height(t-mid,half,v.crown_radius)-v.thickness;
+            timber(t,v.rib_width,top-height,height,kit::WOOD);
+        }
+    }
+    p.add(Shape::mesh(section_mesh(section,rect,v.thickness,v.crown_radius)));
+    for bridge in &v.bridges {
+        for edge in bridge.windows(2) {
+            if let Some(t) = section.crossing(edge[0],edge[1]) {
+                let dx=edge[1].x-edge[0].x; let dy=edge[1].y-edge[0].y;
+                let sine=((section.direction.x*dy-section.direction.y*dx)/(dx*dx+dy*dy).sqrt()).abs();
+                timber(t,v.bridge_width/sine.max(0.01),crown_height(t-mid,half,v.crown_radius),v.bridge_height,kit::WOOD);
+            }
+        }
+    }
+    p.text(pos2(rect.left()+6.0,rect.center().y-30.0),Align2::LEFT_BOTTOM,"Crown & ribs",FontId::proportional(11.0),MUTED);
 }
 
 pub(super) fn paint(state: &State, ui: &mut Ui, size: Vec2) {
-    let o = state.params.options();
-    let design = &state.preview_design;
     let active = PARAMS[state.active_param].name;
-
-    let (r, response) = ui.allocate_exact_size(size, Sense::hover());
+    let (r,response) = ui.allocate_exact_size(size,Sense::hover());
     #[cfg(test)]
-    trace_left_target(ui, "board-panel", response.rect);
-    response.on_hover_text(
-        "Live soundboard vibration overlaid with spruce ribs underneath, rim clamping around the perimeter, and glowing bridge pins where active strings drive the wood.",
-    );
-
-    let p = ui.painter_at(r);
-    p.rect_filled(r, 8.0, PANEL);
-
-    let Some(v) = &state.view else {
-        p.text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            "Building the instrument…",
-            FontId::proportional(16.0),
-            MUTED,
-        );
+    trace_left_target(ui,"board-panel",response.rect);
+    response.on_hover_text("A cutaway of the spruce and the ribs beneath it. The section follows the grain; its crown, rib and bridge dimensions come from this instrument. Light shows its real vibration energy.");
+    let p=ui.painter_at(r);
+    p.rect_filled(r,8.0,PANEL);
+    let Some(v)=&state.view else {
+        p.text(r.center(),Align2::CENTER_CENTER,"Building the instrument…",FontId::proportional(16.0),MUTED);
         return;
     };
-
-    let rib_hl = active == "Rib spacing" || active == "Rib height";
-    let rim_hl = active == "Rim grip";
-    let crown_hl = active == "Crown radius" || active == "Thickness";
-    let bridge_hl = active == "Bridge height";
-
-    // Fit the soundboard generously inside the single canvas
-    let aspect = ((v.max.x - v.min.x) / (v.max.y - v.min.y)) as f32;
-    let avail_h = (r.height() - 78.0).max(80.0);
-    let avail_w = (r.width() - 180.0).max(80.0);
-    let h = avail_h.min(avail_w / aspect);
-    let center = pos2(r.center().x, r.top() + 30.0 + avail_h * 0.5);
-    let br = Rect::from_center_size(center, vec2(h * aspect, h));
-
-    let to = |q: Point| -> Pos2 {
-        pos2(
-            br.left() + (q.x - v.min.x) as f32 / (v.max.x - v.min.x) as f32 * br.width(),
-            br.bottom() - (q.y - v.min.y) as f32 / (v.max.y - v.min.y) as f32 * br.height(),
-        )
-    };
-
-    // 1. Live simulated displacement heatmap
-    if let Some(t) = &state.texture {
-        p.image(
-            t.id(),
-            br,
-            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    }
-
-    // 2. Spruce ribs overlaid underneath across the grain (spacing & height respond live!)
-    let grain = design.board.grain_angle;
-    // Ribs run perpendicular to the spruce grain (dir = grain + 90 deg), stepped along grain
-    let rib_dir = Point { x: -grain.sin(), y: grain.cos() };
-    let step_dir = Point { x: grain.cos(), y: grain.sin() };
-    let mid_board = Point {
-        x: 0.5 * (v.min.x + v.max.x),
-        y: 0.5 * (v.min.y + v.max.y),
-    };
-    let spacing = design.board.rib_spacing.clamp(0.06, 0.30);
-    let rib_w = (1.2 + ((o.rib_height_mm - 10.0) / 26.0) as f32 * 2.4).clamp(1.0, 4.0);
-    let rib_col = if rib_hl {
-        AMBER.gamma_multiply(0.58)
+    let (face,section_rect) = if r.height() >= 360.0 {
+        let section = Rect::from_min_max(pos2(r.left()+28.0,r.bottom()-102.0),r.right_bottom()-vec2(28.0,12.0));
+        (Rect::from_min_max(r.left_top()+vec2(24.0,20.0),pos2(r.right()-24.0,section.top()-12.0)),section)
     } else {
-        RIB_WOOD.gamma_multiply(0.24)
+        let section=Rect::from_min_max(pos2(r.left()+18.0,r.bottom()-60.0),r.right_bottom()-vec2(18.0,8.0));
+        (Rect::from_min_max(r.left_top()+vec2(18.0,18.0),pos2(r.right()-18.0,section.top()-12.0)),section)
     };
-    let mut rib_count = 0usize;
-    let span = 1.6;
-    let max_k = (1.4 / spacing).ceil() as i32;
-    for k in -max_k..=max_k {
-        let off = k as f64 * spacing;
-        let c = Point {
-            x: mid_board.x + step_dir.x * off,
-            y: mid_board.y + step_dir.y * off,
-        };
-        let p0 = Point { x: c.x - rib_dir.x * span, y: c.y - rib_dir.y * span };
-        let p1 = Point { x: c.x + rib_dir.x * span, y: c.y + rib_dir.y * span };
-        let segs = clip_line_to_board(&v.outline, p0, p1);
-        if !segs.is_empty() {
-            rib_count += 1;
-        }
-        for (a, b) in segs {
-            p.line_segment([to(a), to(b)], Stroke::new(rib_w, rib_col));
+    let aspect=((v.max.x-v.min.x)/(v.max.y-v.min.y)) as f32;
+    let h=face.height().min(face.width()/aspect);
+    let br=Rect::from_center_size(face.center(),vec2(h*aspect,h));
+    let scale=br.width()/(v.max.x-v.min.x) as f32;
+    let to=|q: Point| pos2(br.left()+(q.x-v.min.x) as f32*scale,br.bottom()-(q.y-v.min.y) as f32*scale);
+    let outline: Vec<_>=v.outline.iter().map(|q|to(*q)).collect();
+    kit::solid(&p,&outline,kit::SPRUCE.gamma_multiply(0.82),0.8);
+    // These are the actual grid-quantized stretches, not a decorative count/spacing.
+    for &(a,b,_) in &v.ribs { beam(&p,to(a),to(b),v.rib_width as f32*scale,kit::WOOD); }
+    if let Some(texture)=&state.texture {
+        // The plate grid describes motion, not the timber boundary. Clip the UVs
+        // to the actual board silhouette instead of using a mask made from grid cells.
+        let mut mesh=epaint::Mesh::with_texture(texture.id());
+        for &pos in &outline { mesh.vertices.push(epaint::Vertex{pos,uv:pos2((pos.x-br.left())/br.width(),(pos.y-br.top())/br.height()),color:Color32::WHITE}); }
+        for i in 1..outline.len()-1 {mesh.add_triangle(0,i as u32,i as u32+1);}
+        p.add(Shape::mesh(mesh));
+    }
+    let rim_color=if active=="Rim grip" { AMBER.gamma_multiply(0.6) } else { kit::WOOD.gamma_multiply(0.45+0.2*v.rim_clamp as f32) };
+    p.add(Shape::closed_line(outline,Stroke::new(1.0,rim_color)));
+    for bridge in &v.bridges {
+        for edge in bridge.windows(2) { beam(&p,to(edge[0]),to(edge[1]),v.bridge_width as f32*scale,kit::WOOD); }
+    }
+    let energy=ui.ctx().data_mut(|data|data.get_temp_mut_or_default::<BoardGlow>(Id::new("board:energy")).strings.clone());
+    for (i,q) in v.string_bridge.iter().enumerate() {
+        let amount=light(energy.get(i).copied().unwrap_or(0.0),5e-7);
+        if amount>0.001 {
+            for (radius,alpha) in [(0.025,0.06),(0.016,0.13),(0.006,0.8)] { p.circle_filled(to(*q),radius*scale,BOARD_LIGHT.gamma_multiply(alpha*amount)); }
         }
     }
+    let section=BoardSection::new(&v.outline,v.grain_angle);
+    p.text(br.center_bottom()+vec2(0.0,5.0),Align2::CENTER_TOP,"Cutaway",FontId::proportional(11.0),MUTED);
+    paint_section(&p,section_rect,v,&section);
+}
 
-    // 3. Subtle crown dome contour rings (tighter & brighter when board is more domed / crown_radius smaller)
-    if o.crown_radius_m > 0.1 {
-        let dome_strength = (14.0 / o.crown_radius_m).clamp(0.15, 1.4) as f32;
-        let crown_col = if crown_hl {
-            AMBER.gamma_multiply(0.55)
-        } else {
-            Color32::from_rgb(200, 196, 180).gamma_multiply((0.12 * dome_strength).clamp(0.04, 0.22))
-        };
-        let dome_c = Point { x: 0.56, y: 0.68 };
-        for ring_i in 1..=3 {
-            let rad = 0.13 * ring_i as f64 / dome_strength.sqrt().max(0.6) as f64;
-            let pts: Vec<Pos2> = (0..=36)
-                .filter_map(|k| {
-                    let a = k as f64 / 36.0 * std::f64::consts::TAU;
-                    let q = Point {
-                        x: dome_c.x + rad * a.cos(),
-                        y: dome_c.y + rad * 1.15 * a.sin(),
-                    };
-                    point_in_polygon(&v.outline, q).then(|| to(q))
-                })
-                .collect();
-            if pts.len() >= 4 {
-                p.add(Shape::line(pts, Stroke::new(if crown_hl { 1.3 } else { 0.8 }, crown_col)));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn real_board_energy_is_phase_independent_finite_and_generation_owned() {
+        let design = piano_engine::make_grand(&GrandOptions::default());
+        let mut piano = piano_engine::Piano::new(&design, &piano_engine::PianoOptions::default()).unwrap();
+        piano.note_on(60, 2.5);
+        let mut snapshot = piano.new_snapshot();
+        let mut positive = BoardGlow::default();
+        let mut negative = BoardGlow::default();
+        let mut saw_energy = false;
+        for frame in 0..30 {
+            for _ in 0..1600 { let (left,right) = piano.step(); assert!(left.is_finite() && right.is_finite()); }
+            piano.fill_snapshot(&mut snapshot, 60);
+            let inverted: Vec<_> = snapshot.board.iter().map(|v| -*v).collect();
+            let now = frame as f64 / 30.0;
+            positive.update(1, &snapshot.board, &snapshot.string_level, now);
+            negative.update(1, &inverted, &snapshot.string_level, now);
+            assert_eq!(positive.nodes, negative.nodes);
+            assert!(positive.nodes.iter().chain(&positive.strings).all(|e| e.is_finite() && *e >= 0.0));
+            saw_energy |= positive.nodes.iter().any(|e| *e > 1e-20);
+        }
+        assert!(saw_energy, "the real struck board must light the envelope");
+        let replacement = piano_engine::Piano::new(&design, &piano_engine::PianoOptions::default()).unwrap();
+        let silent = replacement.new_snapshot();
+        positive.update(2, &silent.board, &silent.string_level, 1.1);
+        assert!(positive.nodes.iter().chain(&positive.strings).all(|e| *e == 0.0));
+    }
+    #[test]
+    fn section_intersects_actual_ribs_and_preserves_crown_radius() {
+        let design = piano_engine::make_grand(&GrandOptions::default());
+        let piano = piano_engine::Piano::new(&design, &piano_engine::PianoOptions::default()).unwrap();
+        let section = BoardSection::new(&design.board.outline, design.board.grain_angle);
+        assert!(section.lo.is_finite() && section.hi.is_finite() && section.hi > section.lo);
+        let mut crossed = 0;
+        for (a,b,height) in piano.plate().ribs() {
+            if let Some(t) = section.crossing(a,b) {
+                assert!(t >= section.lo && t <= section.hi && height > 0.0);
+                let point = Point { x: section.origin.x+t*section.direction.x, y: section.origin.y+t*section.direction.y };
+                assert!(point_in_polygon(&design.board.outline, point));
+                crossed += 1;
             }
         }
-    }
-
-    // 4. Outer soundboard rim perimeter — unmistakably visualizes `Soundboard rim clamping` (0..1)!
-    let clamp = o.rim_clamp.clamp(0.0, 1.0) as f32;
-    let mut outline_pts: Vec<Pos2> = v.outline.iter().map(|q| to(*q)).collect();
-    if let Some(first) = outline_pts.first().copied() {
-        outline_pts.push(first);
-    }
-    let rim_col = if rim_hl {
-        AMBER
-    } else {
-        Color32::from_rgb(
-            (115.0 + 68.0 * clamp) as u8,
-            (118.0 + 58.0 * clamp) as u8,
-            (114.0 + 38.0 * clamp) as u8,
-        )
-    };
-    let rim_width = 1.2 + 2.4 * clamp;
-    if clamp < 0.25 {
-        // Nearly free / hinged rim: draw dashed outline so "free edge" reads immediately
-        for seg in outline_pts.windows(2) {
-            let d = seg[1] - seg[0];
-            let len = d.length().max(1.0);
-            let steps = (len / 10.0).ceil() as usize;
-            for s in (0..steps).step_by(2) {
-                let t0 = s as f32 / steps as f32;
-                let t1 = ((s + 1) as f32 / steps as f32).min(1.0);
-                p.line_segment(
-                    [seg[0] + d * t0, seg[0] + d * t1],
-                    Stroke::new(rim_width, rim_col),
-                );
-            }
+        assert!(crossed > 3, "the section must cross real ribs, not decorative lines");
+        let half = (section.hi-section.lo)*0.5;
+        assert_eq!(crown_height(half,half,design.board.crown_radius),0.0);
+        assert!(crown_height(0.0,half,design.board.crown_radius) > crown_height(0.0,half,design.board.crown_radius*2.0));
+        assert_eq!(crown_height(0.0,half,0.0),0.0);
+        let rect=Rect::from_min_size(Pos2::ZERO,vec2(600.0,80.0));
+        let mesh=section_mesh(&section,rect,design.board.thickness,design.board.crown_radius);
+        let scale=(rect.width()-12.0)/(section.hi-section.lo) as f32;
+        assert_eq!(mesh.vertices.len(),66);
+        assert_eq!(mesh.indices.len(),192);
+        for pair in mesh.vertices.chunks_exact(2) {
+            assert_eq!(pair[0].pos.x,pair[1].pos.x);
+            assert!((pair[1].pos.y-pair[0].pos.y-design.board.thickness as f32*scale).abs()<0.0001);
         }
-    } else {
-        p.add(Shape::line(outline_pts.clone(), Stroke::new(rim_width, rim_col)));
+        assert!(mesh.vertices[32].pos.y<mesh.vertices[0].pos.y);
+        assert_eq!(mesh.vertices[0].color,kit::SPRUCE);
     }
-    // Clamping ticks around outer rim proportional to rim_clamp (or highlighted on hover!)
-    if clamp >= 0.2 || rim_hl {
-        let tick_len = 2.5 + 4.5 * clamp;
-        let tick_alpha = if rim_hl { 0.95 } else { 0.22 + 0.45 * clamp };
-        for seg in outline_pts.windows(2) {
-            let d = seg[1] - seg[0];
-            let len = d.length();
-            if len < 8.0 {
-                continue;
-            }
-            // Outward normal for screen-space Y-down CCW outline
-            let out_n = vec2(d.y / len, -d.x / len);
-            let count = ((len / 18.0).round() as usize).max(1);
-            for k in 1..count {
-                let pt = seg[0] + d * (k as f32 / count as f32);
-                p.line_segment(
-                    [pt, pt + out_n * tick_len],
-                    Stroke::new(1.1, rim_col.gamma_multiply(tick_alpha)),
-                );
-            }
-        }
-    }
-
-    // 5. Bass & Treble bridges + clearly styled active string drive pins
-    let bridge_w = (2.0 + ((o.bridge_height_mm - 20.0) / 30.0) as f32 * 2.2).clamp(1.8, 4.4);
-    for (index, bridge) in v.bridges.iter().enumerate() {
-        p.add(Shape::line(
-            bridge.iter().map(|q| to(*q)).collect(),
-            Stroke::new(
-                bridge_w,
-                if bridge_hl { AMBER } else { BRIDGE_WOOD },
-            ),
-        ));
-        if let Some(mid) = bridge.get(bridge.len() / 2) {
-            let point = to(*mid);
-            let x = if index == 0 {
-                br.left() - 14.0
-            } else {
-                br.right() + 14.0
-            };
-            p.line_segment([point, pos2(x, point.y)], Stroke::new(0.7, MUTED));
-            p.text(
-                pos2(x, point.y),
-                if index == 0 {
-                    Align2::RIGHT_CENTER
-                } else {
-                    Align2::LEFT_CENTER
-                },
-                if index == 0 { "Bass bridge" } else { "Treble bridge" },
-                FontId::proportional(11.0),
-                if bridge_hl { AMBER } else { Color32::from_gray(200) },
-            );
-        }
-    }
-
-    // Active string-to-bridge drive pins (subtle resting pins + luminous rings when vibrating!)
-    for (i, q) in v.string_bridge.iter().enumerate() {
-        let pt = to(*q);
-        let lv = state.snap.string_level.get(i).copied().unwrap_or(0.0);
-        if lv > 2e-7 {
-            let a = (0.35 + 0.14 * (lv / 2e-7).log10()).clamp(0.0, 1.0);
-            p.circle_stroke(pt, 3.5 + 3.0 * a, Stroke::new(1.0, AMBER.gamma_multiply(0.45 * a)));
-            p.circle_filled(pt, 2.8, AMBER.gamma_multiply(a));
-        } else if i % 4 == 0 {
-            p.circle_filled(pt, 1.1, Color32::from_gray(120).gamma_multiply(0.45));
-        }
-    }
-
-    // Callout for rim clamping when hovered
-    if rim_hl {
-        let rim_pt = to(Point { x: 1.33, y: 0.62 });
-        let lbl_x = br.right() + 14.0;
-        p.line_segment([rim_pt, pos2(lbl_x, rim_pt.y)], Stroke::new(0.9, AMBER));
-        p.text(
-            pos2(lbl_x, rim_pt.y),
-            Align2::LEFT_CENTER,
-            format!("Rim ({:.0}% clamped)", clamp * 100.0),
-            FontId::proportional(11.0),
-            AMBER,
-        );
-    }
-
-    // Top bar inside canvas
-    p.text(
-        r.left_top() + vec2(14.0, 10.0),
-        Align2::LEFT_TOP,
-        "Soundboard · live plate vibration + spruce ribs & rim",
-        FontId::proportional(11.5),
-        Color32::from_rgb(224, 224, 214),
-    );
-    p.text(
-        pos2(r.right() - 14.0, r.top() + 10.0),
-        Align2::RIGHT_TOP,
-        format!("±{:.2} μm", state.board_scale * 1e6),
-        FontId::monospace(10.5),
-        MUTED,
-    );
-
-    // Keyboard edge label just under board outline
-    p.text(
-        pos2(br.center().x, br.bottom() + 6.0),
-        Align2::CENTER_TOP,
-        "Keyboard edge",
-        FontId::proportional(9.5),
-        MUTED,
-    );
-
-    // Bottom legend + compact structural spec readout (zero extra panel needed!)
-    p.text(
-        pos2(r.left() + 14.0, r.bottom() - 22.0),
-        Align2::LEFT_BOTTOM,
-        "Amber: up · Blue: down · Glowing bridge pins: vibrating strings driving the wood",
-        FontId::proportional(10.0),
-        AMBER.gamma_multiply(0.9),
-    );
-    p.text(
-        pos2(r.left() + 14.0, r.bottom() - 7.0),
-        Align2::LEFT_BOTTOM,
-        format!(
-            "{:.1} mm spruce · {} ribs ({:.0} mm tall @ {:.0} mm) · {:.0} m crown · rim {:.0}% clamped",
-            o.board_thickness_mm,
-            rib_count,
-            o.rib_height_mm,
-            o.rib_spacing_mm,
-            o.crown_radius_m,
-            clamp * 100.0,
-        ),
-        FontId::proportional(10.0),
-        MUTED,
-    );
 }

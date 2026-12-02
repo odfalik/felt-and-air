@@ -44,7 +44,7 @@ fn actual_compact_keyboard_and_control_widths_fit_without_category_anchor_drift(
                 } else { failures.borrow_mut().push(format!("{label}: no fresh actual keyboard response")); }
                 // Header rails/resets are outside the sidebar; do not intersect them
                 // with its viewport or silently omit the header's compact-width risk.
-                for (kind, name) in [("control", "Volume"), ("reset", "Volume"), ("reset", "Board grid")] {
+                for (kind, name) in [("control", "Volume")] {
                     match f.trace(kind, name) {
                         Some((rect, clip, _)) if fits(rect, clip.intersect(f.screen())) => {}
                         Some((rect, clip, _)) => failures.borrow_mut().push(format!("{label}: header {kind} {name} clipped: rect={rect:?}, visible={:?}", clip.intersect(f.screen()))),
@@ -52,7 +52,7 @@ fn actual_compact_keyboard_and_control_widths_fit_without_category_anchor_drift(
                     }
                 }
                 let (viewport, _, _) = f.sidebar();
-                for kind in ["control", "reset"] {
+                for kind in ["control"] {
                     let mut bad = Vec::new();
                     for p in PARAMS.iter().filter(|p| p.tab == tab) {
                         match f.trace(kind, p.name) {
@@ -100,7 +100,7 @@ fn actual_compact_last_control_and_reset_are_reachable_at_real_scroll_end() {
                 }
                 let (viewport, content, offset) = f.sidebar();
                 println!("COMPACT actual end {label} last={last} viewport={viewport:?} content={content:?} offset={offset:?}");
-                for kind in ["control", "reset"] {
+                for kind in ["control"] {
                     match f.trace(kind, last) {
                         Some((rect, clip, _)) if fits(rect, clip.intersect(viewport).intersect(f.screen())) => {}
                         Some((rect, clip, _)) => failures.borrow_mut().push(format!("{label}: final {kind} {last} not fully reachable: rect={rect:?}, visible={:?}", clip.intersect(viewport).intersect(f.screen()))),
@@ -130,7 +130,7 @@ fn actual_compact_header_and_footer_widgets_are_fully_reachable() {
                 let widgets=f.ctx.data(|data|data.get_temp::<Vec<(String,Rect,Rect)>>(Id::new("compact:widgets")))
                     .expect("fresh actual header/footer traces from State.show");
                 let required=vec!["header:title","header:preset","header:save","header:demo",
-                    "header:play","header:elapsed","header:grid","header:diagnostics",
+                    "header:play","header:elapsed","header:grid","category:4",
                     "footer:sustain","footer:soft","footer:sostenuto","footer:settings",
                     "footer:keyboard","footer:help","category:0","category:1","category:2","category:3"];
                 for name in required {
@@ -147,7 +147,7 @@ fn actual_compact_header_and_footer_widgets_are_fully_reachable() {
                 }
                 // Both header factory resets and the actual Volume rail require
                 // complete X AND Y containment, including wrapped header rows.
-                for (kind,name) in [("control","Volume"),("reset","Volume"),("reset","Board grid")] {
+                for (kind,name) in [("control","Volume")] {
                     match f.trace(kind,name) {
                         Some((rect,clip,_)) if fits(rect,clip.intersect(f.screen()))=>{},
                         Some((rect,clip,_))=>failures.borrow_mut().push(format!("{label}: full header {kind} {name} clipped: {rect:?} in {clip:?}")),

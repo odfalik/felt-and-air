@@ -2,7 +2,8 @@
 //! driven by real measured engine `ActionTrace` and 30 Hz `Snapshot` telemetry (per-key hammer
 //! and damper lifts, felt compression, shank flex, key depression, and live unison wire waves).
 use super::*;
-use crate::editor::strings_view::WIRE_COLORS;
+use crate::editor::kit;
+use crate::editor::kit::WIRE_COLORS;
 use piano_engine::piano::{ActionPhase, ActionPose, ActionPoseRecord, ActionStroke, ActionTrace};
 use piano_engine::{GrandOptions, Snapshot};
 
@@ -14,18 +15,16 @@ const STALE_S: f64 = 0.100;
 const CONTACT_CUE_S: f64 = 0.090;
 const VIEW_GAP_MIN_M: f64 = -0.008;
 const VIEW_GAP_MAX_M: f64 = 0.064;
-const NEIGHBOR_DEPTH: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct MotionPose {
     head_m: f64,
+    key_m: f64,
+    damper: f64,
+    flex_m: f64,
+    compression_m:f64,
     string_m: [f64; 3],
     phase: ActionPhase,
-}
-impl MotionPose {
-    fn gap_m(&self) -> f64 {
-        self.string_m[0] - self.head_m
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Provenance {
@@ -128,11 +127,64 @@ fn pivot_angle_for_drop(dy_down: f32) -> f32 {
     delta
 }
 
+// A retained hammer or the idle C4 preview may differ from the latest focused key.
+// Its damper must follow that key's measured lift, not a zero/other-key focus field.
+fn damper_lift_for_key(snap: &Snapshot, midi: i32) -> f32 {
+    if snap.focus_midi == midi {
+        snap.damper_lift.clamp(0.0, 1.0)
+    } else {
+        snap.key_damper_lift.get((midi - 21) as usize).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+    }
+}
+
+const WIPPEN_PIVOT: Pos2 = Pos2::new(635.0, 268.0);
+const DAMPER_PIVOT: Pos2 = Pos2::new(620.0, 280.0);
+const KNUCKLE_CONTACT: Pos2 = Pos2::new(584.5, 217.5);
+fn hinge(point: Pos2, pivot: Pos2, angle: f32) -> Pos2 {
+    let d = point - pivot;
+    let (s, c) = angle.sin_cos();
+    pivot + vec2(d.x * c - d.y * s, d.x * s + d.y * c)
+}
+const BALANCE: Pos2 = Pos2::new(475.0,304.0);
+const CAP: Pos2 = Pos2::new(594.0,274.0);
+fn key_point(v:Pos2, d:f32)->Pos2 { hinge(v,BALANCE,-0.05*d) }
+// Solve the angle of a rigid flat contact face. In the lever's coordinates
+// the follower has fixed normal distance h and can slide along its face.
+fn face_angle(pivot:Pos2, follower:Pos2, h:f32)->f32 {
+    let v=follower-pivot;
+    (-v.y).atan2(-v.x)+(h/v.length()).asin()
+}
+fn wippen_point(point:Pos2, depression:f32)->Pos2 {
+    hinge(point,WIPPEN_PIVOT,face_angle(WIPPEN_PIVOT,key_point(CAP,depression),CAP.y-WIPPEN_PIVOT.y))
+}
+fn jack_points(depression:f32, rest_drop:f32, let_off:f32)->[Pos2;3] {
+    let tip=rotate_around_pivot(KNUCKLE_CONTACT,pivot_angle_for_drop(rest_drop));
+    let base=pos2(tip.x-7.0,263.0);
+    // The jack toes out about its own pin at the end of key travel. No
+    // interpolated hammer rise: once escaped it cannot prop up the head.
+    let trip=((depression-let_off+0.12)/0.12).clamp(0.,1.);
+    [base,pos2(base.x,tip.y),tip].map(|v|wippen_point(hinge(v,base,-0.85*trip),depression))
+}
+fn repetition_points(depression: f32, rest_drop: f32) -> [Pos2; 2] {
+    let tip = rotate_around_pivot(pos2(581.0, 216.8), pivot_angle_for_drop(rest_drop));
+    [pos2(614.0, 258.0), tip].map(|v| wippen_point(v, depression))
+}
+fn damper_guide(lift: f32) -> [Pos2; 2] {
+    let rise = lift.clamp(0.0, 1.0) * 22.0;
+    [pos2(315.0, 85.0 - rise), pos2(315.0, 256.0 - rise)]
+}
+fn damper_lever(point: Pos2, lift: f32) -> Pos2 {
+    hinge(point,DAMPER_PIVOT,face_angle(DAMPER_PIVOT,damper_guide(lift)[1],256.0-DAMPER_PIVOT.y))
+}
+
+fn rect_points(a: Pos2, b: Pos2) -> [Pos2; 4] {
+    [a, pos2(b.x, a.y), b, pos2(a.x, b.y)]
+}
+
 pub(in crate::editor) struct ActionIllustration {
     felt: Vec<Pos2>,
     molding: Vec<Pos2>,
     seam: Vec<Pos2>,
-    shank: Vec<Pos2>,
     generation: Option<u64>,
     last_step: u64,
     last_sequence: u64,
@@ -144,41 +196,30 @@ pub(in crate::editor) struct ActionIllustration {
     initial_step: u64,
     owner_unavailable: bool,
     frozen: Option<SampledPose>,
-    wire_scale: f32,
 }
 
 impl Default for ActionIllustration {
     fn default() -> Self {
-        let mut felt = vec![pos2(390.0, 100.0), pos2(424.0, 100.0)];
-        cubic(&mut felt, pos2(440.0, 100.0), pos2(450.0, 109.0), pos2(451.0, 125.0), CURVE_TOLERANCE);
-        cubic(&mut felt, pos2(449.0, 146.0), pos2(445.0, 175.0), pos2(435.0, 198.0), CURVE_TOLERANCE);
-        cubic(&mut felt, pos2(424.0, 200.0), pos2(408.0, 199.0), pos2(400.0, 185.0), CURVE_TOLERANCE);
-        cubic(&mut felt, pos2(388.0, 165.0), pos2(380.0, 143.0), pos2(380.0, 120.0), CURVE_TOLERANCE);
-        cubic(&mut felt, pos2(380.0, 108.0), pos2(382.0, 100.0), pos2(390.0, 100.0), CURVE_TOLERANCE);
+        let mut felt = vec![pos2(400.0, 100.0), pos2(418.0, 100.0)];
+        cubic(&mut felt, pos2(432.0, 100.0), pos2(438.0, 109.0), pos2(438.0, 124.0), CURVE_TOLERANCE);
+        cubic(&mut felt, pos2(438.0, 141.0), pos2(434.0, 170.0), pos2(427.0, 182.0), CURVE_TOLERANCE);
+        cubic(&mut felt, pos2(419.0, 183.0), pos2(410.0, 175.0), pos2(404.0, 163.0), CURVE_TOLERANCE);
+        cubic(&mut felt, pos2(396.0, 149.0), pos2(392.0, 133.0), pos2(393.0, 119.0), CURVE_TOLERANCE);
+        cubic(&mut felt, pos2(393.0, 107.0), pos2(395.0, 100.0), pos2(400.0, 100.0), CURVE_TOLERANCE);
         felt.pop();
-
-        let mut molding = vec![pos2(414.0, 124.0)];
-        cubic(&mut molding, pos2(428.0, 123.0), pos2(440.0, 135.0), pos2(440.0, 151.0), CURVE_TOLERANCE);
-        cubic(&mut molding, pos2(440.0, 166.0), pos2(437.0, 184.0), pos2(430.0, 190.0), CURVE_TOLERANCE);
-        cubic(&mut molding, pos2(417.0, 190.0), pos2(407.0, 178.0), pos2(403.0, 165.0), CURVE_TOLERANCE);
-        cubic(&mut molding, pos2(398.0, 150.0), pos2(401.0, 130.0), pos2(414.0, 124.0), CURVE_TOLERANCE);
+        let mut molding = vec![pos2(418.0, 135.0)];
+        cubic(&mut molding, pos2(427.0, 134.0), pos2(432.0, 143.0), pos2(431.0, 155.0), CURVE_TOLERANCE);
+        cubic(&mut molding, pos2(431.0, 164.0), pos2(429.0, 178.0), pos2(424.0, 182.0), CURVE_TOLERANCE);
+        cubic(&mut molding, pos2(416.0, 178.0), pos2(410.0, 160.0), pos2(412.0, 147.0), CURVE_TOLERANCE);
+        cubic(&mut molding, pos2(412.0, 140.0), pos2(414.0, 136.0), pos2(418.0, 135.0), CURVE_TOLERANCE);
         molding.pop();
-
-        let mut seam = vec![pos2(385.0, 121.0)];
-        cubic(&mut seam, pos2(385.0, 151.0), pos2(398.0, 179.0), pos2(411.0, 191.0), CURVE_TOLERANCE);
-
-        let shank = vec![
-            pos2(438.0, 164.0),
-            pos2(660.0, 217.0),
-            pos2(658.0, 227.0),
-            pos2(440.0, 178.0),
-        ];
+        let mut seam = vec![pos2(398.0, 119.0)];
+        cubic(&mut seam, pos2(398.0, 146.0), pos2(408.0, 167.0), pos2(420.0, 177.0), CURVE_TOLERANCE);
 
         Self {
             felt,
             molding,
             seam,
-            shank,
             generation: None,
             last_step: 0,
             last_sequence: 0,
@@ -190,7 +231,6 @@ impl Default for ActionIllustration {
             initial_step: 0,
             owner_unavailable: false,
             frozen: None,
-            wire_scale: 1e-4,
         }
     }
 }
@@ -286,7 +326,7 @@ impl ActionIllustration {
             }
             ActionPhase::Invalid => return None,
         };
-        (head.is_finite()
+        (head.is_finite() && pose.ky_m.is_finite()
             && pose
                 .string_along_m
                 .iter()
@@ -294,6 +334,10 @@ impl ActionIllustration {
                 .all(|x| x.is_finite()))
         .then_some(MotionPose {
             head_m: head,
+            key_m: pose.ky_m,
+            damper: pose.damper_lift,
+            flex_m:if pose.shank_observed() {pose.eta_m-pose.xi_m}else{0.},
+            compression_m: if pose.phase==ActionPhase::Flight {pose.string_along_m.iter().take(meta.string_count as usize).map(|s|(head-s).max(0.)).fold(0.,f64::max)}else{0.},
             string_m: pose.string_along_m,
             phase: pose.phase,
         })
@@ -367,6 +411,10 @@ impl ActionIllustration {
             };
             let draw = MotionPose {
                 head_m: a.head_m + (b.head_m - a.head_m) * alpha,
+                key_m: a.key_m + (b.key_m - a.key_m) * alpha,
+                damper:a.damper+(b.damper-a.damper)*alpha,
+                flex_m:a.flex_m+(b.flex_m-a.flex_m)*alpha,
+                compression_m:a.compression_m+(b.compression_m-a.compression_m)*alpha,
                 string_m: std::array::from_fn(|i| a.string_m[i] + (b.string_m[i] - a.string_m[i]) * alpha),
                 phase: a.phase,
             };
@@ -472,452 +520,183 @@ impl ActionIllustration {
         chosen
     }
 
-    /// Paint the unified rotational hammer cutaway + down-the-rail perspective bank.
-    pub(in crate::editor) fn paint(
-        &mut self,
-        ui: &mut Ui,
-        snap: &Snapshot,
-        options: &GrandOptions,
-        active: &str,
-        size: Vec2,
-    ) -> Response {
+    // One part set for the foreground and every receding hammer.
+    fn hammer(&self, p: &Painter, xf: impl Fn(Pos2) -> Pos2, angle: f32,
+        flex: f32, compression: f32, mass: f32, felt: Color32, fade: f32, scale: f32) {
+        let rotated = |v| xf(rotate_around_pivot(v, angle));
+        let shank = [pos2(420.0, 162.0), pos2(548.0, 191.0 + flex), pos2(661.0, 218.0),
+            pos2(659.0, 225.0), pos2(548.0, 201.0 + flex), pos2(423.0, 174.0)];
+        kit::solid(p, &shank.map(rotated), kit::WOOD.gamma_multiply(fade), scale);
+        kit::rod(p, rotated(pos2(444.0, 168.0)), rotated(pos2(658.0, 220.0)), 1.1 * scale,
+            kit::WOOD.gamma_multiply(0.48 * fade));
+        let felt_pt = |v: Pos2| {
+            let mut v = CROWN + (v - CROWN) * mass;
+            v.y += compression * (1.0 - (v.y - CROWN.y) / 45.0).clamp(0.0, 1.0);
+            rotated(v)
+        };
+        let outer: Vec<_> = self.felt.iter().map(|&v| felt_pt(v)).collect();
+        kit::felt_mesh(p, &outer, felt.gamma_multiply(fade), scale);
+        // Layered felt follows the same measured pose, not an independent animation.
+        for (factor, color) in [(0.90, Color32::from_rgb(239, 234, 218)), (0.77, Color32::from_rgb(225, 221, 204))] {
+            let layer: Vec<_> = self.felt.iter().map(|&v| felt_pt(pos2(416.0, 151.0) + (v - pos2(416.0, 151.0)) * factor)).collect();
+            kit::solid(p, &layer, color.gamma_multiply(fade), 0.0);
+        }
+        let core: Vec<_> = self.molding.iter().map(|&v| felt_pt(v)).collect();
+        kit::solid(p, &core, kit::WOOD.gamma_multiply(fade), 0.0);
+        p.add(Shape::line(self.seam.iter().map(|&v| felt_pt(v)).collect(),
+            Stroke::new((0.75 * scale).max(0.4), kit::WOOD.gamma_multiply(0.58 * fade))));
+        for v in [pos2(401.0, 124.0), pos2(407.0, 136.0), pos2(415.0, 117.0),
+            pos2(425.0, 128.0), pos2(419.0, 157.0), pos2(405.0, 151.0)] {
+            p.line_segment([felt_pt(v), felt_pt(v + vec2(1.1, 2.0))],
+                Stroke::new((0.45 * scale).max(0.3), Color32::WHITE.gamma_multiply(0.32 * fade)));
+        }
+        // Knuckle leather under the shank; its position is rigidly attached.
+        let knuckle = [pos2(576.0, 205.0), pos2(595.0, 207.0), pos2(592.0, 219.0), pos2(577.0, 216.0)];
+        kit::solid(p, &knuckle.map(rotated), kit::LEATHER.gamma_multiply(fade), scale * 0.5);
+        kit::pin(p, xf(PIVOT), (3.0 * scale).max(1.0));
+    }
+
+    pub(in crate::editor) fn paint(&mut self, ui: &mut Ui, snap: &Snapshot,
+        options: &GrandOptions, design: &piano_engine::PianoDesign, active: &str, size: Vec2) -> Response {
         let trace = &snap.action;
         let now = ui.ctx().input(|input| input.time);
         let state = self.render_state(trace, now);
         let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 8.0, PANEL);
-
         let part = selected_part(active);
         let moving = matches!(state, RenderState::Live(_));
         let shown = match state {
             RenderState::Live(s) | RenderState::Paused(s) => Some(s),
             RenderState::Unavailable(s) => s,
-            RenderState::Neutral | RenderState::Buffering | RenderState::AwaitingBracket => None,
+            _ => None,
         };
         let pose = shown.map(|s| s.draw);
+        let hero_midi = shown.map(|s| s.meta.midi as i32)
+            .or_else(|| (snap.focus_midi >= 21).then_some(snap.focus_midi)).unwrap_or(60);
+        let hero_index = (hero_midi - 21).clamp(0, 87) as usize;
+        let note = design.notes.iter().find(|n| n.midi == hero_midi).unwrap_or(&design.notes[39]);
+        let scale = ((rect.width() - 32.0) / 520.0).min((rect.height() - 32.0) / 280.0).clamp(0.45, 2.2);
+        let origin = pos2(rect.center().x - 460.0 * scale,
+            rect.center().y - 10.0 - 205.0 * scale);
+        let screen = |v: Pos2| pos2(origin.x + v.x * scale, origin.y + v.y * scale);
+        // The una corda shift goes into the page in this side projection.
+        let hammer_screen = screen;
+        let units_per_m = 104.0 / 0.050;
+        let rest_drop = (design.action.rest_distance * units_per_m) as f32;
+        let drop = pose.map(|v| (-v.head_m.clamp(-VIEW_GAP_MAX_M, -VIEW_GAP_MIN_M) * units_per_m) as f32)
+            .unwrap_or((1.0 - snap.key_hammer_lift[hero_index].clamp(0.0, 1.05)) * rest_drop);
+        let angle = pivot_angle_for_drop(drop);
+        let depression = pose.map(|v| (v.key_m / design.action.key_travel.max(1e-6)) as f32)
+            .unwrap_or(if snap.focus_midi == hero_midi { snap.key_depression } else { 0.0 }).clamp(0.0, 1.0);
+        let key = |v| key_point(v,depression);
+        let felt_fill = if options.hammer_hardness > 1.5 { Color32::from_rgb(232, 230, 220) }
+            else if options.hammer_hardness < 0.7 { Color32::from_rgb(218, 210, 192) } else { KEY };
 
-        // Local cutaway coordinates [160..760] x [24..360] mapped cleanly inside `rect`
-        let scene_w = 600.0;
-        let scene_h = 330.0;
-        let scale = ((rect.width() - 32.0) / scene_w)
-            .min((rect.height() - 44.0) / scene_h)
-            .clamp(0.45, 2.2);
-        let origin = pos2(
-            rect.center().x - 460.0 * scale,
-            rect.top() + 26.0 + (rect.height() - 44.0 - scene_h * scale) * 0.48,
-        );
-        // Real physical Una Corda (soft pedal) hammer-rail sideways glide (0.0..=1.0 from engine `soft_pos`!)
-        let soft_pos = snap.soft_pos.clamp(0.0, 1.0);
-        let una_shift = vec2(8.0 * scale * soft_pos, 2.8 * scale * soft_pos);
-        let to_screen = |pt: Pos2| -> Pos2 { pos2(origin.x + pt.x * scale, origin.y + pt.y * scale) };
-        let to_hammer_screen = |pt: Pos2| -> Pos2 { to_screen(pt) + una_shift };
-
-        // Vertical displacement mapping: 0.047 m rest distance maps to ~96 cutaway units (~22 deg arc!)
-        let cutaway_units_per_m = 104.0 / 0.050;
-        let hero_midi: i32 = shown
-            .map(|s| s.meta.midi as i32)
-            .or_else(|| (snap.focus_midi >= 21).then_some(snap.focus_midi))
-            .unwrap_or(60);
-
-        // ─── 1. RECEDING PERSPECTIVE HAMMER & DAMPER BANK (back-to-front!) ───
-        // Inspired by down-the-rail grand action perspective: recedes gently up-left into depth.
-        // Driven live by REAL `snap.key_hammer_lift` and `snap.key_damper_lift` across neighbors!
-        let dir: i32 = if hero_midi + NEIGHBOR_DEPTH as i32 <= 108 { 1 } else { -1 };
-        let vanish = pos2(195.0, 82.0); // subtle perspective vanishing point along the action rail
-
-        // Draw receding action rail beam connecting the back flanges to the hero flange
-        let back_t = 0.935f32.powi(NEIGHBOR_DEPTH as i32);
-        let persp_pt = |pt: Pos2, depth: usize| -> Pos2 {
-            let f = 0.932f32.powi(depth as i32);
-            let shifted = pos2(pt.x - depth as f32 * 5.2, pt.y - depth as f32 * 2.2);
-            pos2(
-                vanish.x + (shifted.x - vanish.x) * f,
-                vanish.y + (shifted.y - vanish.y) * f,
-            )
-        };
-
-        // Subtle wooden rail receding into the distance
-        let rail_back_top = to_screen(persp_pt(pos2(648.0, 224.0), NEIGHBOR_DEPTH));
-        let rail_back_bot = to_screen(persp_pt(pos2(648.0, 268.0), NEIGHBOR_DEPTH));
-        let rail_front_top = to_screen(pos2(648.0, 224.0));
-        let rail_front_bot = to_screen(pos2(648.0, 268.0));
-        p.add(Shape::convex_polygon(
-            vec![rail_back_top, rail_front_top, rail_front_bot, rail_back_bot],
-            Color32::from_rgb(42, 50, 54).gamma_multiply(0.85),
-            Stroke::new(0.8, Color32::from_rgb(76, 86, 88)),
-        ));
-        let _ = back_t;
-
-        // Draw recessed neighbors k = NEIGHBOR_DEPTH down to 1
-        for k in (1..=NEIGHBOR_DEPTH).rev() {
-            let n_midi = (hero_midi + dir * k as i32).clamp(21, 108);
-            let n_idx = (n_midi - 21) as usize;
-            let h_lift = snap.key_hammer_lift[n_idx].clamp(0.0, 1.05);
-            let d_lift = snap.key_damper_lift[n_idx].clamp(0.0, 1.0);
-            // 0 lift = rest (94 units below string), 1 lift = at string (0 units)
-            let drop_units = (1.0 - h_lift) * 94.0;
-            let ang = pivot_angle_for_drop(drop_units);
-
-            let fade = 0.84f32.powi(k as i32);
-            let felt_col = Color32::from_rgb(
-                (54.0 + 135.0 * fade) as u8,
-                (60.0 + 130.0 * fade) as u8,
-                (62.0 + 116.0 * fade) as u8,
-            );
-            let shank_col = Color32::from_rgb(
-                (48.0 + 96.0 * fade) as u8,
-                (52.0 + 82.0 * fade) as u8,
-                (52.0 + 58.0 * fade) as u8,
-            );
-            let stroke_col = Color32::from_rgb(76, 84, 86).gamma_multiply(0.35 + 0.5 * fade);
-
-            let xf = |pt: Pos2| -> Pos2 { to_hammer_screen(persp_pt(rotate_around_pivot(pt, ang), k)) };
-
-            // Recessed shank
-            let s0 = xf(pos2(440.0, 171.0));
-            let s1 = xf(PIVOT);
-            p.line_segment([s0, s1], Stroke::new((3.4 * scale * fade.sqrt()).max(1.0), shank_col));
-
-            // Recessed felt silhouette (clean closed contour)
-            let felt_pts: Vec<Pos2> = self.felt.iter().step_by(2).map(|&pt| xf(pt)).collect();
-            if felt_pts.len() >= 3 {
-                let mut mesh = epaint::Mesh::default();
-                let center = xf(pos2(416.0, 148.0));
-                mesh.colored_vertex(center, felt_col);
-                for &pt in &felt_pts {
-                    mesh.colored_vertex(pt, felt_col);
-                }
-                let n = felt_pts.len();
-                for i in 0..n {
-                    mesh.add_triangle(0, (i + 1) as u32, ((i + 1) % n + 1) as u32);
-                }
-                p.add(Shape::mesh(mesh));
-                p.add(Shape::closed_line(felt_pts, Stroke::new(0.7, stroke_col)));
-            }
-
-            // Recessed damper pad for damped notes (A0..F#6 -> key 1..69 -> midi 21..89)
-            if n_midi <= 89 {
-                let dy_damp = -d_lift * 16.0;
-                let d0 = to_screen(persp_pt(pos2(304.0, 72.0 + dy_damp), k));
-                let d1 = to_screen(persp_pt(pos2(342.0, 96.0 + dy_damp), k));
-                let dr = Rect::from_two_pos(d0, d1);
-                p.rect_filled(dr, 2.0, Color32::from_rgb(66, 74, 78).gamma_multiply(0.45 + 0.45 * fade));
-            }
+        // Front section only; the other keys do not share this string plane.
+        let bracket=[pos2(649.,220.),pos2(678.,220.),pos2(687.,286.),pos2(675.,287.),pos2(665.,242.),pos2(649.,236.)];
+        kit::solid(&p,&bracket.map(hammer_screen),kit::IRON,scale);
+        // Actual damper position, its guide wire and mechanically linked lever.
+        if note.has_damper {
+            let lift = pose.map_or_else(||damper_lift_for_key(snap,hero_midi),|v|v.damper as f32);
+            let guide = damper_guide(lift);
+            kit::rod(&p, screen(guide[0]), screen(guide[1]), 1.5 * scale, kit::STEEL);
+            let lever = [pos2(300.0, 256.0), pos2(333.0,256.0), pos2(620.0, 276.0), pos2(680.0, 282.0),
+                pos2(680.0, 287.0), pos2(620.0, 284.0), pos2(300.0, 261.0)];
+            kit::solid(&p, &lever.map(|v| screen(damper_lever(v, lift))), kit::WOOD, scale * 0.5);
+            kit::solid(&p, &rect_points(pos2(612.0, 273.0), pos2(646.0, 300.0)).map(screen), kit::IRON, scale * 0.5);
+            kit::pin(&p, screen(DAMPER_PIVOT), 2.2 * scale);
+            // The guide and head already show the measured lift. No separate pedal marker.
         }
 
-        // ─── 2. OVERHEAD REAL UNISON WIRES (Strings-tab visual language!) ───
-        let wire_count = shown
-            .map(|s| (s.meta.string_count as usize).clamp(1, 3))
-            .unwrap_or(3);
-        let peak_wire = snap
-            .shape
-            .iter()
-            .zip(snap.shape_nodes)
-            .flat_map(|(s, n)| s[..n.min(s.len())].iter())
-            .fold(1e-7f32, |m, x| m.max(x.abs()));
-        self.wire_scale = peak_wire.max(self.wire_scale * 0.97).max(2e-5);
 
-        let wire_x0 = rect.left() + 18.0;
-        let wire_x1 = rect.right() - 18.0;
-        let strike_screen_x = to_screen(CROWN).x;
-        let total_force: f32 = snap.hammer_force.iter().sum();
+        // Balance rail and a shaped wooden key, not a line with a pivot dot.
+        kit::solid(&p, &rect_points(pos2(440.0, 316.0), pos2(510.0, 337.0)).map(hammer_screen), kit::WOOD.gamma_multiply(0.58), scale);
+        kit::solid(&p, &rect_points(pos2(449.0, 311.0), pos2(501.0, 319.0)).map(hammer_screen), kit::FELT.gamma_multiply(0.45), 0.0);
+        kit::rod(&p, hammer_screen(pos2(475.0, 290.0)), hammer_screen(pos2(475.0, 315.0)), 2.4 * scale, kit::BRASS);
+        // Keytops are exterior geometry: the shared action still uses its measured key travel.
+        let sharp = crate::editor::black(hero_midi);
+        let front = if sharp { 305.0 } else { 236.0 };
+        let key_body = [pos2(front, 298.0), pos2(704.0, 298.0), pos2(704.0, 313.0), pos2(front, 319.0)];
+        kit::solid(&p, &key_body.map(|v| hammer_screen(key(v))), kit::WOOD, scale);
+        if sharp {
+            let top = [pos2(front,298.0),pos2(front+4.5,281.0),pos2(397.0,281.0),pos2(399.0,298.0)];
+            kit::solid(&p, &top.map(|v|hammer_screen(key(v))), Color32::from_rgb(49,47,45), scale*0.4);
+            p.line_segment([hammer_screen(key(top[1])),hammer_screen(key(top[2]))],Stroke::new(scale,Color32::from_gray(106)));
+        } else {
+            kit::solid(&p, &rect_points(pos2(front, 294.0), pos2(397.0, 298.0)).map(|v| hammer_screen(key(v))), KEY, 0.0);
+        }
+        p.line_segment([hammer_screen(key(pos2(346.0, 300.0))), hammer_screen(key(pos2(699.0, 300.0)))],
+            Stroke::new(1.0 * scale, kit::WOOD.gamma_multiply(0.42)));
 
+        // Capstan, wippen and repetition geometry is linked to the measured key.
+        let wippen = |v: Pos2| wippen_point(v, depression);
+        kit::rod(&p, hammer_screen(key(pos2(CAP.x, 298.0))), hammer_screen(key(CAP)), 4.8 * scale, kit::BRASS);
+        kit::solid(&p, &rect_points(pos2(492.0, 253.0), pos2(638.0, 268.0)).map(|v| hammer_screen(wippen(v))), kit::WOOD.gamma_multiply(0.82), scale);
+        kit::solid(&p, &rect_points(pos2(CAP.x-10.0,264.0),pos2(CAP.x+10.0,CAP.y)).map(|v| hammer_screen(wippen(v))), kit::LEATHER, 0.0);
+        kit::pin(&p, hammer_screen(WIPPEN_PIVOT), 3.0 * scale);
+        let repetition = repetition_points(depression, rest_drop);
+        let jack = jack_points(depression,rest_drop,(design.action.key_at_let_off/design.action.key_travel) as f32);
+        kit::rod(&p, hammer_screen(repetition[0]), hammer_screen(repetition[1]), 4.5 * scale, kit::WOOD);
+        kit::pin(&p, hammer_screen(repetition[0]), 2.2 * scale);
+        kit::rod(&p, hammer_screen(jack[0]), hammer_screen(jack[1]), 5.5 * scale, kit::WOOD);
+        kit::rod(&p, hammer_screen(jack[1]), hammer_screen(jack[2]), 5.0 * scale, kit::WOOD);
+        kit::pin(&p, hammer_screen(jack[0]), 2.2 * scale);
+        // The check's leather lip is fixed on a key-mounted stem. Regulate
+        // it against the moulding tail at the model's held check distance.
+        let origin_m=shown.filter(|s|s.meta.return_origin.valid).map_or(0.,|s|s.meta.return_origin.origin_m);
+        let check_drop=((design.action.check_distance-origin_m)*units_per_m) as f32;
+        let tail=rotate_around_pivot(CROWN+(pos2(430.,164.)-CROWN)*(options.hammer_mass as f32).sqrt().clamp(0.84,1.20),pivot_angle_for_drop(check_drop));
+        let lip=hinge(tail,BALANCE,0.05); // undo full key depression
+        let pad=[lip,lip+vec2(9.,-6.),lip+vec2(16.,5.),lip+vec2(5.,11.)];
+        kit::rod(&p,hammer_screen(key(pos2(lip.x+8.,301.))),hammer_screen(key(lip+vec2(9.,6.))),3.*scale,kit::STEEL);
+        kit::solid(&p,&pad.map(|v|hammer_screen(key(v))),kit::LEATHER,scale*0.6);
+        kit::solid(&p, &rect_points(pos2(646.0, 211.0), pos2(680.0, 233.0)).map(hammer_screen), kit::WOOD, scale);
+        self.hammer(&p, hammer_screen, angle, (pose.map_or(0.,|v|v.flex_m as f32) * 3200.0).clamp(-10.0, 10.0),
+            (pose.map_or(0.,|v|v.compression_m as f32) * units_per_m as f32).clamp(0.0, 6.0),
+            (options.hammer_mass as f32).sqrt().clamp(0.84, 1.20), felt_fill, 1.0, scale);
+
+
+        // Unison wires use measured displacement only for the matching focused note.
+        let wire_count = note.strings.len().clamp(1, 3);
+        let first_string:usize=design.notes.iter().take_while(|n|n.midi!=hero_midi).map(|n|n.strings.len()*(if n.two_polarisations {2}else{1})+n.duplex.len()).sum();
         for i in 0..wire_count {
-            let base_y = to_screen(pos2(CROWN.x, CROWN.y - 3.0 - i as f32 * 5.0)).y;
-            let skip_fade = if wire_count == 3 && i == 2 { 1.0 - 0.68 * soft_pos } else { 1.0 };
-            let col = if part == Part::String {
-                EDGE
-            } else {
-                WIRE_COLORS[i.min(2)].gamma_multiply(skip_fade)
-            };
-            let n = snap.shape_nodes[i];
-            if snap.focus_midi >= 21 && n >= 2 {
-                // Render real simulated string wave spanning the cutaway!
-                let amp = (8.5 * scale).min(14.0);
-                let pts: Vec<Pos2> = (0..n)
-                    .map(|j| {
-                        let frac = j as f32 / (n - 1) as f32;
-                        let disp = (snap.shape[i][j] / self.wire_scale).clamp(-1.0, 1.0) * amp;
-                        pos2(wire_x0 + (wire_x1 - wire_x0) * frac, base_y - disp)
-                    })
-                    .collect();
-                p.add(Shape::line(pts.clone(), Stroke::new(2.8, col.gamma_multiply(0.18))));
-                p.add(Shape::line(pts, Stroke::new(1.4, col)));
-            } else {
-                p.line_segment([pos2(wire_x0, base_y), pos2(wire_x1, base_y)], Stroke::new(1.3, col.gamma_multiply(0.8)));
-            }
+            let y = screen(pos2(408.0, 97.0 - i as f32 * 5.0)).y;
+            let n = snap.shape_nodes[i].min(snap.shape[i].len());
+            let points = if snap.focus_midi == hero_midi && n >= 2 {
+                (0..n).map(|j|pos2(rect.left()+18.0+(rect.width()-36.0)*j as f32/(n-1) as f32,
+                    y-(snap.shape[i][j]*8000.).tanh()*2.5*scale)).collect()
+            } else {vec![pos2(rect.left()+18.0,y),pos2(rect.right()-18.0,y)]};
+            kit::wire(&p, &points, &note.strings[i], i,
+                snap.string_level.get(first_string + i).copied().unwrap_or(0.0),
+                (if kit::wound(&note.strings[i]) { 1.8 } else { 1.2 }) * scale);
         }
-
-        // Subtle contact glow on wires during real hammer impact
-        if total_force > 0.1 {
-            let glow_r = (6.0 + (total_force / 4.0).min(18.0)) * scale;
-            let c_pt = pos2(strike_screen_x, to_screen(CROWN).y - 4.0 * scale);
-            p.circle_filled(c_pt, glow_r, AMBER.gamma_multiply(0.20));
-            p.circle_filled(c_pt, glow_r * 0.42, AMBER.gamma_multiply(0.65));
+        if note.has_damper {
+            let lift = pose.map_or_else(||damper_lift_for_key(snap,hero_midi),|v|v.damper as f32);
+            kit::damper_head(&p, screen(pos2(315.0, 97.0 - lift * 22.0)), 58.0 * scale, 26.0 * scale, 1.0);
         }
-
-        // ─── 3. REAL DAMPER PAD (lifts smoothly with snap.damper_lift / half-pedaling!) ───
-        let has_damper = if snap.focus_midi >= 21 {
-            snap.damper_span[1] > snap.damper_span[0]
-        } else {
-            hero_midi <= 89
-        };
-        if has_damper {
-            let d_lift = if snap.focus_midi >= 21 { snap.damper_lift } else { 0.0 };
-            let lift_px = d_lift * 22.0;
-            let damp_y_bot = CROWN.y - 3.0 - lift_px;
-            let damp_y_top = damp_y_bot - 26.0;
-            let damp_x0 = 286.0;
-            let damp_x1 = 344.0;
-            // Slim damper guide wire descending behind
-            p.line_segment(
-                [to_screen(pos2(315.0, damp_y_bot)), to_screen(pos2(315.0, 255.0))],
-                Stroke::new(1.2, FRAME.gamma_multiply(0.65)),
-            );
-            // Wooden damper head + white felt underside wedge
-            let wood_r = Rect::from_two_pos(
-                to_screen(pos2(damp_x0, damp_y_top)),
-                to_screen(pos2(damp_x1, damp_y_top + 11.0)),
-            );
-            let felt_r = Rect::from_two_pos(
-                to_screen(pos2(damp_x0 + 3.0, damp_y_top + 11.0)),
-                to_screen(pos2(damp_x1 - 3.0, damp_y_bot)),
-            );
-            let d_stroke = Stroke::new(
-                if part == Part::Damper { 1.6 } else { 0.9 },
-                if part == Part::Damper { EDGE } else { INK },
-            );
-            p.rect_filled(wood_r, 2.0, Color32::from_rgb(78, 62, 54));
-            p.rect_stroke(wood_r, 2.0, d_stroke, StrokeKind::Inside);
-            p.rect_filled(felt_r, 1.5, KEY.gamma_multiply(0.92));
-            p.rect_stroke(felt_r, 1.5, d_stroke, StrokeKind::Inside);
-            p.text(
-                pos2(wood_r.center().x, wood_r.top() - 4.0),
-                Align2::CENTER_BOTTOM,
-                if d_lift > 0.75 { "Damper (up)" } else { "Damper" },
-                FontId::proportional(10.0),
-                if part == Part::Damper { EDGE } else { MUTED },
-            );
+        let cue = if moving { Self::recent_contact(trace, shown.unwrap().source.cursor_s) } else { None };
+        let caption = shown.map(|s|format!("{} · {:.1} g hammer",note_name(s.meta.midi as i32),s.meta.hammer_mass_kg*1000.0))
+            .unwrap_or_else(||"Grand action".into());
+        p.text(pos2(rect.left()+14.0,rect.bottom()-8.0),Align2::LEFT_BOTTOM,caption,FontId::proportional(11.0),MUTED);
+        #[cfg(test)] {
+            let status = match state { RenderState::Neutral=>"Neutral",RenderState::Buffering=>"Buffering",
+                RenderState::AwaitingBracket=>"AwaitingBracket",RenderState::Unavailable(_)=>"Unavailable",
+                RenderState::Paused(_)=>"Paused",RenderState::Live(_)=>"Live" };
+            let snapshot = PaintTrace { panel:rect,clip:p.clip_rect(),status,
+                identity:shown.map(|s|(self.generation.unwrap(),s.meta.midi,s.meta.stroke_sequence)),
+                bracket:shown.map(|s|(s.source.lower_step,s.source.upper_step,s.source.alpha,s.source.cursor_s)),
+                cue_steps:cue.map(|c|(c.meta.stroke_sequence,c.pose_step,c.solve_step)),felt_color:felt_fill,
+                reference_color:if part==Part::String {EDGE} else {WIRE_COLORS[0]},cue_color:EDGE };
+            ui.ctx().data_mut(|data|data.insert_temp(Id::new("action:paint"),snapshot));
         }
-
-        // ─── 4. CLEAN KEYBED / ACTION RAIL BASE + LIVE KEY LEVER ───
-        // Stationary flange bracket & vertical action rail on right
-        let rail_r = Rect::from_two_pos(to_screen(pos2(646.0, 212.0)), to_screen(pos2(686.0, 286.0)));
-        p.rect_filled(rail_r, 3.0, CASE);
-        p.rect_stroke(rail_r, 3.0, Stroke::new(1.0, INK.gamma_multiply(0.7)), StrokeKind::Inside);
-        // Key lever bar along bottom reacting to real `snap.key_depression`
-        let key_dip = snap.key_depression * 10.0;
-        let key_left = to_screen(pos2(236.0, 304.0 + key_dip));
-        let key_fulcrum = to_screen(pos2(475.0, 304.0));
-        let key_back = to_screen(pos2(666.0, 304.0 - key_dip * 0.75));
-        p.add(Shape::line(
-            vec![key_left, key_fulcrum, key_back],
-            Stroke::new(
-                (7.0 * scale).clamp(4.0, 9.0),
-                if part == Part::Key { EDGE } else { Color32::from_rgb(132, 126, 112).gamma_multiply(0.65) },
-            ),
-        ));
-        p.circle_filled(key_fulcrum, 3.2 * scale, FRAME);
-
-        // ─── 5. HERO PIVOTING HAMMER, SHANK & REAL FELT COMPRESSION / SHANK FLEX ───
-        // Compute vertical drop below string (0 at string, ~0.047 m at rest)
-        let head_m = pose.map_or(-0.022, |pr| pr.head_m.clamp(-VIEW_GAP_MAX_M, -VIEW_GAP_MIN_M));
-        let drop_units = (-head_m * cutaway_units_per_m) as f32;
-        let angle = pivot_angle_for_drop(drop_units);
-
-        // Subtle parameter-driven felt plumpness (mass & softness) + real Hertzian compression!
-        let mass_scale = (options.hammer_mass as f32).sqrt().clamp(0.84, 1.20);
-        let comp_squash = (snap.felt_compression_m * 1400.0).clamp(0.0, 0.22); // real indentation!
-        let felt_pt = |pt: Pos2| -> Pos2 {
-            // Scale around molding center for mass, and gently flatten top crown under real contact
-            let c = pos2(416.0, 152.0);
-            let mut d = (pt - c) * mass_scale;
-            if d.y < 0.0 && comp_squash > 0.001 {
-                d.y *= 1.0 - comp_squash;
-                d.x *= 1.0 + comp_squash * 0.45;
-            }
-            to_hammer_screen(rotate_around_pivot(c + d, angle))
-        };
-
-        // Tapered wooden shank with real elastic flex from `snap.shank_flex_m`!
-        let flex_px = (snap.shank_flex_m * 3200.0).clamp(-10.0, 10.0);
-        let shank_start = rotate_around_pivot(pos2(440.0, 171.0), angle);
-        let shank_mid = rotate_around_pivot(pos2(550.0, 196.0 + flex_px), angle);
-        let shank_end = PIVOT;
-        let shank_pts = vec![
-            to_hammer_screen(rotate_around_pivot(self.shank[0], angle)),
-            to_hammer_screen(rotate_around_pivot(pos2(548.0, 190.0 + flex_px), angle)),
-            to_hammer_screen(rotate_around_pivot(self.shank[1], angle)),
-            to_hammer_screen(rotate_around_pivot(self.shank[2], angle)),
-            to_hammer_screen(rotate_around_pivot(pos2(548.0, 202.0 + flex_px), angle)),
-            to_hammer_screen(rotate_around_pivot(self.shank[3], angle)),
-        ];
-        {
-            let mut mesh = epaint::Mesh::default();
-            mesh.colored_vertex(to_hammer_screen(shank_mid), WOOD);
-            for &pt in &shank_pts {
-                mesh.colored_vertex(pt, WOOD);
-            }
-            let n = shank_pts.len();
-            for i in 0..n {
-                mesh.add_triangle(0, (i + 1) as u32, ((i + 1) % n + 1) as u32);
-            }
-            p.add(Shape::mesh(mesh));
-            p.add(Shape::closed_line(
-                shank_pts,
-                Stroke::new(if part == Part::Shank { 1.6 } else { 0.9 }, if part == Part::Shank { EDGE } else { INK }),
-            ));
-        }
-        let _ = (shank_start, shank_end);
-
-        // Hero Felt head
-        let felt_screen: Vec<Pos2> = self.felt.iter().map(|&pt| felt_pt(pt)).collect();
-        let felt_fill = if options.hammer_hardness > 1.5 {
-            Color32::from_rgb(232, 230, 220)
-        } else if options.hammer_hardness < 0.7 {
-            Color32::from_rgb(218, 210, 192)
-        } else {
-            KEY
-        };
-        {
-            let mut mesh = epaint::Mesh::default();
-            mesh.colored_vertex(felt_pt(pos2(416.0, 150.0)), felt_fill);
-            for &pt in &felt_screen {
-                mesh.colored_vertex(pt, felt_fill);
-            }
-            let n = felt_screen.len();
-            for i in 0..n {
-                mesh.add_triangle(0, (i + 1) as u32, ((i + 1) % n + 1) as u32);
-            }
-            p.add(Shape::mesh(mesh));
-            p.add(Shape::closed_line(
-                felt_screen,
-                Stroke::new(if part == Part::Felt { 1.8 } else { 1.1 }, if part == Part::Felt { EDGE } else { INK }),
-            ));
-        }
-
-        // Wood molding core inside felt
-        let mold_screen: Vec<Pos2> = self.molding.iter().map(|&pt| felt_pt(pt)).collect();
-        {
-            let mut mesh = epaint::Mesh::default();
-            mesh.colored_vertex(felt_pt(pos2(420.0, 158.0)), WOOD);
-            for &pt in &mold_screen {
-                mesh.colored_vertex(pt, WOOD);
-            }
-            let n = mold_screen.len();
-            for i in 0..n {
-                mesh.add_triangle(0, (i + 1) as u32, ((i + 1) % n + 1) as u32);
-            }
-            p.add(Shape::mesh(mesh));
-            p.add(Shape::closed_line(
-                mold_screen,
-                Stroke::new(if part == Part::Hammer { 1.6 } else { 1.1 }, if part == Part::Hammer { EDGE } else { FRAME }),
-            ));
-        }
-
-        // Felt under-wrap seam & flange pivot pin
-        p.add(Shape::line(self.seam.iter().map(|&pt| felt_pt(pt)).collect(), Stroke::new(0.9, FRAME)));
-        let pivot_scr = to_hammer_screen(PIVOT);
-        p.circle_filled(pivot_scr, (4.8 * scale).max(3.2), EDGE);
-        p.circle_stroke(pivot_scr, (4.8 * scale).max(3.2), Stroke::new(1.0, SIDE));
-        if soft_pos > 0.05 {
-            p.text(
-                pos2(rect.right() - 14.0, rect.top() + 12.0),
-                Align2::RIGHT_TOP,
-                format!("Una corda {:.0}%", soft_pos * 100.0),
-                FontId::proportional(10.5),
-                AMBER.gamma_multiply(0.45 + 0.55 * soft_pos),
-            );
-        }
-
-        // Subtle historical contact ghost outline during brief impact window
-        let cue = if moving {
-            Self::recent_contact(trace, shown.unwrap().source.cursor_s)
-        } else {
-            None
-        };
-        if let Some(cue) = cue.filter(|c| c.pose_step == c.solve_step.saturating_add(1)) {
-            let cue_drop = (-cue.pose.head_m.clamp(-VIEW_GAP_MAX_M, -VIEW_GAP_MIN_M) * cutaway_units_per_m) as f32;
-            let cue_ang = pivot_angle_for_drop(cue_drop);
-            let ghost: Vec<Pos2> = self
-                .felt
-                .iter()
-                .map(|&pt| to_screen(rotate_around_pivot(pt, cue_ang)))
-                .collect();
-            p.add(Shape::closed_line(ghost, Stroke::new(1.0, EDGE.gamma_multiply(0.55))));
-        }
-
-        // ─── 6. CALM, CLEAN INSTRUMENT HUD (no debug jargon clutter) ───
-        let header_txt = if let Some(s) = shown {
-            format!(
-                "{} · {:.1} g hammer · let-off {:.1} mm",
-                note_name(s.meta.midi as i32),
-                s.meta.hammer_mass_kg * 1000.0,
-                s.meta.let_off_effective_m() * 1000.0,
-            )
-        } else {
-            "Action cutaway · play a note or chord to see hammers & dampers move".into()
-        };
-        p.text(
-            pos2(rect.left() + 14.0, rect.bottom() - 8.0),
-            Align2::LEFT_BOTTOM,
-            header_txt,
-            FontId::proportional(11.0),
-            if part == Part::Gap { EDGE } else { MUTED },
-        );
-
-        if let Some(pr) = pose {
-            let right_txt = if total_force > 0.1 {
-                format!("Contact {:.1} N", total_force)
-            } else {
-                let phase_lbl = match pr.phase {
-                    ActionPhase::Flight => "In flight",
-                    ActionPhase::Returning => "Returning",
-                    ActionPhase::Checked => "Backcheck",
-                    ActionPhase::Rest => "At rest",
-                    ActionPhase::Invalid => "",
-                };
-                format!("{phase_lbl} · Gap {:+.1} mm", pr.gap_m() * 1000.0)
-            };
-            p.text(
-                pos2(rect.right() - 14.0, rect.bottom() - 8.0),
-                Align2::RIGHT_BOTTOM,
-                right_txt,
-                FontId::monospace(10.5),
-                if total_force > 0.1 { AMBER } else { INK },
-            );
-        }
-
-        #[cfg(test)]
-        {
-            let status = match state {
-                RenderState::Neutral => "Neutral",
-                RenderState::Buffering => "Buffering",
-                RenderState::AwaitingBracket => "AwaitingBracket",
-                RenderState::Unavailable(_) => "Unavailable",
-                RenderState::Paused(_) => "Paused",
-                RenderState::Live(_) => "Live",
-            };
-            let snapshot = PaintTrace {
-                panel: rect,
-                clip: p.clip_rect(),
-                status,
-                identity: shown.map(|s| (self.generation.unwrap(), s.meta.midi, s.meta.stroke_sequence)),
-                bracket: shown.map(|s| (s.source.lower_step, s.source.upper_step, s.source.alpha, s.source.cursor_s)),
-                cue_steps: cue.map(|c| (c.meta.stroke_sequence, c.pose_step, c.solve_step)),
-                felt_color: felt_fill,
-                reference_color: if part == Part::String { EDGE } else { WIRE_COLORS[0] },
-                cue_color: EDGE,
-            };
-            ui.ctx().data_mut(|data| data.insert_temp(Id::new("action:paint"), snapshot));
-        }
-
-        response.on_hover_text(
-            "Rotational hammer cutaway and receding hammer bank driven live by the simulation: pivot arc, felt compression, shank flex, key depression, damper lift, and unison wires.",
-        )
+        response.on_hover_text("Side view of one key, its hammer and its damper.")
     }
 }
+
+#[cfg(test)]
+#[path = "action_consumer_tests.rs"]
+mod action_consumer_tests;
 
 #[cfg(test)]
 mod tests {

@@ -2,6 +2,7 @@
 //! and disposal happen off the audio thread. Audio only moves ownership through bounded queues.
 pub mod bake;
 mod demo;
+mod repo_library;
 mod editor;
 mod paths;
 mod presets;
@@ -37,8 +38,14 @@ pub(crate) struct PianoParams {
 }
 impl PianoParams {
     fn new() -> Self {
+        Self::starting_from(presets::recital())
+    }
+    /// Every quantity starts at, and resets to, its value in `reference`. Production always
+    /// passes the reference instrument. Offscreen review pictures pass another instrument,
+    /// because a host is the only thing that may change a value afterwards; in those
+    /// pictures the reset markers therefore treat the pictured values as the reference.
+    fn starting_from(reference: GrandOptions) -> Self {
         let dirty = Arc::new(AtomicBool::new(false));
-        let reference = GrandOptions::default();
         let settings = PARAMS
             .iter()
             .map(|p| {
@@ -200,6 +207,14 @@ fn build(o: &GrandOptions, fs: f64, grid: f64, generation: u64, epoch: u64) -> O
     }
     let view = BoardView {
         generation,
+        ribs: plate.ribs(),
+        rib_width: d.board.rib_width,
+        grain_angle: d.board.grain_angle,
+        thickness: d.board.thickness,
+        crown_radius: d.board.crown_radius,
+        bridge_width: d.board.bridge_width,
+        bridge_height: d.board.bridge_height,
+        rim_clamp: d.board.rim_clamp,
         outline: d.board.outline,
         bridges: d.board.bridges,
         string_bridge: (0..piano.string_count())
@@ -248,6 +263,7 @@ pub struct PhysicalPiano {
     retired: Arc<ArrayQueue<Built>>,
     demos: Arc<Vec<demo::Demo>>,
     player: demo::Player,
+    play_queue: Option<(usize,usize)>,
     left: Vec<f32>,
     right: Vec<f32>,
     since_snapshot: usize,
@@ -264,8 +280,11 @@ impl Default for PhysicalPiano {
 impl PhysicalPiano {
     // Same production construction/evaluation order; tests supply ONLY an in-memory catalog.
     fn with_demos(demos:impl FnOnce()->Arc<Vec<demo::Demo>>)->Self {
+        Self::with_demos_from(demos,presets::recital())
+    }
+    fn with_demos_from(demos:impl FnOnce()->Arc<Vec<demo::Demo>>,reference:GrandOptions)->Self {
         Self {
-            params: Arc::new(PianoParams::new()),
+            params: Arc::new(PianoParams::starting_from(reference)),
             shared: Shared::new(),
             built: None,
             sample_rate: 48000.0,
@@ -273,6 +292,7 @@ impl PhysicalPiano {
             retired: Arc::new(ArrayQueue::new(8)),
             demos: demos(),
             player: demo::Player::default(),
+            play_queue: None,
             left: Vec::new(),
             right: Vec::new(),
             since_snapshot: 0,
@@ -383,11 +403,91 @@ impl PhysicalPiano {
         }
         false
     }
+    fn restore_demo_at(&mut self,i:usize,t:f64) {
+        let Some(d)=self.shared.track(&self.demos,i) else{return};
+        let (mut keys,recorded)=d.score.chase(t);
+        let mask=self.shared.demo_hands.load(Ordering::Relaxed);
+        let hand_before=|k:usize,time:f64|{let lane=&d.score.keys[k];let n=lane.partition_point(|note|note.on<time);if n>0 {lane[n-1].hand}else{0}};
+        for (k,v) in keys.iter_mut().enumerate(){let h=hand_before(k,t);if d.score.has_parts && mask & h == 0 {*v=0;}else if *v>0 {self.shared.demo_key_hand[k].store(h,Ordering::Relaxed);}}
+        let pedals=if self.shared.demo_pedals.load(Ordering::Relaxed){recorded}else{[(0.,0);3]};
+        let captured:[u8;88]=std::array::from_fn(|k|if pedals[2].1>0 && (!d.score.has_parts || mask & hand_before(k,pedals[2].0)!=0) {d.score.held(k,pedals[2].0)} else {0});
+        self.input(Input::Soft(pedals[1].1>0,FROM_DEMO));
+        self.input(Input::Sustain(pedals[0].1 as f32/127.,FROM_DEMO));
+        for (k,&v) in captured.iter().enumerate(){if v>0 { self.input(Input::NoteOn {midi:k as i32+21,velocity:v as i32,from:FROM_DEMO}); }}
+        self.input(Input::Sostenuto(pedals[2].1>0,FROM_DEMO));
+        for (k,&v) in keys.iter().enumerate(){let midi=k as i32+21; if v>0 && captured[k]==0 {self.input(Input::NoteOn {midi,velocity:v as i32,from:FROM_DEMO});} else if v==0 && captured[k]>0 {self.input(Input::NoteOff{midi,release:1.,from:FROM_DEMO});}}
+    }
     fn input(&mut self, input: Input) {
+        match input {
+            Input::PlayQueue {queue,offset,seconds,paused} => {
+                let Some(i)=self.shared.collections.get(queue).and_then(|c|c.tracks.get(offset)).copied() else{return};
+                if !seconds.is_finite() || self.shared.track(&self.demos,i).is_none() {return;}
+                // The existing transport supplies all note/pedal chase semantics. No render
+                // can occur between these operations, including a paused selection at t=0.
+                self.input(Input::PlayDemo(i));
+                self.play_queue=Some((queue,offset));
+                self.shared.demo_queue.store(queue as i32,Ordering::Relaxed);
+                if paused {self.input(Input::PauseDemo(i,true));}
+                self.input(Input::SeekDemo(i,seconds));
+                return;
+            }
+            Input::DemoSpeed(percent)=>{
+                self.shared.demo_speed.store(percent.clamp(50,150),Ordering::Relaxed);
+                return;
+            }
+            Input::DemoHands(mask)=>{
+                let mask=mask & 3; self.shared.demo_hands.store(mask,Ordering::Relaxed);
+                if !self.player.index.and_then(|i|self.shared.track(&self.demos,i)).is_some_and(|d|d.score.has_parts){return;}
+                for k in 0..88 {
+                    let midi=k+21;
+                    if self.shared.held[midi].load(Ordering::Relaxed)&FROM_DEMO != 0 && mask & self.shared.demo_key_hand[k].load(Ordering::Relaxed)==0 {
+                        self.input(Input::NoteOff {midi:midi as i32,release:1.,from:FROM_DEMO});
+                    }
+                }
+                return;
+            }
+            Input::DemoPedals(enabled)=>{
+                if self.shared.demo_pedals.swap(enabled,Ordering::Relaxed)!=enabled {
+                    let values=if enabled && !self.player.paused {
+                        self.player.index.and_then(|i|self.shared.track(&self.demos,i))
+                            .map(|d|d.score.chase(self.player.frame as f64/self.sample_rate).1).unwrap_or([(0.,0);3])
+                    } else {[(0.,0);3]};
+                    // Resume continuous sustain/soft at score time. A sostenuto already
+                    // down needs its original capture set, not the keys held right now;
+                    // let its next recorded downstroke capture rather than replay notes.
+                    self.input(Input::Sostenuto(false,FROM_DEMO));
+                    self.input(Input::Sustain(values[0].1 as f32/127.,FROM_DEMO));
+                    self.input(Input::Soft(values[1].1>0,FROM_DEMO));
+                }
+                return;
+            }
+            Input::PauseDemo(i,pause)=>{
+                if self.player.index==Some(i) && self.player.paused!=pause {
+                    if pause {self.clear_source(FROM_DEMO);} else { self.restore_demo_at(i,self.player.frame as f64/self.sample_rate); }
+                    self.player.paused=pause; self.shared.demo_paused.store(pause,Ordering::Relaxed);
+                }
+                return;
+            }
+            Input::SeekDemo(i,t)=>{
+                if self.player.index==Some(i) && t.is_finite(){
+                    let d=self.shared.track(&self.demos,i).unwrap(); let t=t.clamp(0.,d.seconds);
+                    self.player.next=d.events.partition_point(|e| e.seconds<t);
+                    self.player.frame=(t*self.sample_rate) as u64;
+                    self.player.subframe=0; self.player.tail_frames=0;
+                    self.clear_source(FROM_DEMO); if !self.player.paused {self.restore_demo_at(i,t);}
+                }
+                return;
+            }
+            _=>{}
+        }
         if matches!(input, Input::PlayDemo(_) | Input::StopDemo) {
+            self.play_queue=None;
+            self.shared.demo_queue.store(-1,Ordering::Relaxed);
             self.clear_source(FROM_DEMO);
+            self.shared.demo_paused.store(false,Ordering::Relaxed);
+            self.player = demo::Player::default();
             match input {
-                Input::PlayDemo(i) if i < self.demos.len() => self.player.start(i),
+                Input::PlayDemo(i) if self.shared.track(&self.demos,i).is_some() => self.player.start(i),
                 _ => self.player.index = None,
             }
             self.shared.demo_playing.store(
@@ -440,6 +540,7 @@ impl PhysicalPiano {
             } if (21..=108).contains(&midi) => {
                 self.shared.press(midi, from, false);
                 if self.shared.held[midi as usize].load(Ordering::Relaxed) == 0 {
+                    let release = if release > 0.0 { release } else { b.piano.natural_release(midi) };
                     b.piano.note_off(midi, release);
                 }
             }
@@ -531,11 +632,7 @@ impl PhysicalPiano {
                     NoteEvent::NoteOff { note, velocity, .. } => Some(Input::NoteOff {
                         midi: note as i32,
                         from: FROM_HOST,
-                        release: if velocity > 0.0 {
-                            velocity as f64 * 2.0
-                        } else {
-                            1.0
-                        },
+                        release: shared::release_from_midi((velocity * 127.0).round() as u8),
                     }),
                     NoteEvent::MidiCC { cc: 64, value, .. } => {
                         Some(Input::Sustain(value, FROM_HOST))
@@ -556,39 +653,60 @@ impl PhysicalPiano {
             if done == frames {
                 break;
             }
-            if let Some(i) = self.player.index {
-                while self.player.next < self.demos[i].events.len()
-                    && (self.demos[i].events[self.player.next].seconds * self.sample_rate) as u64
-                        <= self.player.frame
-                {
-                    let e = self.demos[i].events[self.player.next];
+            let speed=u64::from(self.shared.demo_speed.load(Ordering::Relaxed));
+            let mut tail=false;
+            if let Some(i) = self.player.index.filter(|_| !self.player.paused) {
+                while let Some(e) = self.shared.track(&self.demos,i).and_then(|d|d.events.get(self.player.next)).copied() {
+                    if (e.seconds*self.sample_rate) as u64>self.player.frame {break;}
                     self.player.next += 1;
                     self.demo_event(e);
                 }
-                if let Some(e) = self.demos[i].events.get(self.player.next) {
-                    until = until.min(
-                        done + ((e.seconds * self.sample_rate) as u64)
-                            .saturating_sub(self.player.frame)
-                            as usize,
-                    );
-                } else if self.player.frame as f64
-                    > (self.demos[i].seconds + 4.0) * self.sample_rate
-                {
-                    self.input(Input::StopDemo);
+                let track=self.shared.track(&self.demos,i).expect("validated immutable track");
+                if let Some(e) = track.events.get(self.player.next) {
+                    let remaining=((e.seconds*self.sample_rate) as u64-self.player.frame)
+                        .saturating_mul(100).saturating_sub(self.player.subframe);
+                    until=until.min(done.saturating_add(remaining.div_ceil(speed) as usize));
+                } else if self.player.tail_frames >= (4.0*self.sample_rate) as u64 {
+                    let next = if let Some((queue,offset))=self.play_queue {
+                        self.shared.collections.get(queue).and_then(|c|c.tracks.get(offset+1))
+                            .map(|_|Input::PlayQueue{queue,offset:offset+1,seconds:0.0,paused:false})
+                    } else {None};
+                    self.input(next.unwrap_or(Input::StopDemo));
+                    if next.is_some() { continue; }
+                } else {
+                    tail=true;
+                    until=until.min(done+((4.0*self.sample_rate) as u64-self.player.tail_frames) as usize);
                 }
             }
             if let Some(b) = &mut self.built {
                 b.piano
                     .process(&mut self.left[done..until], &mut self.right[done..until]);
             }
-            if self.player.index.is_some() {
-                self.player.frame += (until - done) as u64;
+            if self.player.index.is_some() && !self.player.paused {
+                let rendered=(until-done) as u64;
+                if tail { self.player.tail_frames+=rendered; } else {
+                    let elapsed=self.player.subframe+rendered*speed;
+                    self.player.frame+=elapsed/100;
+                    self.player.subframe=elapsed%100;
+                }
             }
             done = until;
         }
     }
     fn demo_event(&mut self, e: piano_engine::midi::MidiEvent) {
         use piano_engine::midi::MidiKind::*;
+        if e.kind==NoteOn && (21..=108).contains(&e.a) {
+            let k=(e.a-21) as usize;
+            let hand=self.player.index.and_then(|i|self.shared.track(&self.demos,i)).filter(|d|d.score.has_parts).map_or(0,|d|d.score.hand_at(k,e.seconds));
+            self.shared.demo_key_hand[k].store(hand,Ordering::Relaxed);
+            let mask=self.shared.demo_hands.load(Ordering::Relaxed);
+            if hand!=0 && mask&hand==0 {
+                if self.shared.held[e.a as usize].load(Ordering::Relaxed)&FROM_DEMO!=0 {self.input(Input::NoteOff{midi:e.a,release:1.,from:FROM_DEMO});}
+                return;
+            }
+        }
+        if e.kind==NoteOff && (21..=108).contains(&e.a) && self.shared.held[e.a as usize].load(Ordering::Relaxed)&FROM_DEMO==0 {return;}
+        if matches!(e.kind,Sustain|Soft|Sostenuto) && !self.shared.demo_pedals.load(Ordering::Relaxed) {return;}
         self.input(match e.kind {
             NoteOn => Input::NoteOn {
                 midi: e.a,
@@ -598,7 +716,7 @@ impl PhysicalPiano {
             NoteOff => Input::NoteOff {
                 midi: e.a,
                 from: FROM_DEMO,
-                release: if e.b > 0 { e.b as f64 / 64.0 } else { 1.0 },
+                release: shared::release_from_midi(e.b.clamp(0, 127) as u8),
             },
             Sustain => Input::Sustain(e.a as f32 / 127.0, FROM_DEMO),
             Soft => Input::Soft(e.a >= 64, FROM_DEMO),
@@ -664,7 +782,10 @@ impl Plugin for PhysicalPiano {
     }
     fn reset(&mut self) {
         self.clear_source(255);
+        self.play_queue=None;
+        self.shared.demo_queue.store(-1,Ordering::Relaxed);
         self.player = demo::Player::default();
+        self.shared.demo_paused.store(false,Ordering::Relaxed);
         self.shared.demo_playing.store(-1, Ordering::Relaxed);
         self.shared.demo_seconds.store(0.0);
     }
@@ -737,6 +858,7 @@ impl Plugin for PhysicalPiano {
         self.since_snapshot += frames;
         if self.since_snapshot >= (self.sample_rate / 30.0) as usize
             && self.params.editor_state.is_open()
+            && self.shared.visible.load(Ordering::Relaxed)
         {
             self.try_publish_snapshot();
         }

@@ -140,6 +140,8 @@ pub struct Plate {
     pub stiff_nodes: usize,
     pub factor_nnz: usize,
     pub rib_columns: Vec<usize>,
+    /// Full height of each rib in `rib_columns`, m, before it is feathered toward the rim.
+    pub rib_heights: Vec<f64>,
 
     ex: [f64; 2],
     ey: [f64; 2],
@@ -349,6 +351,7 @@ impl Plate {
             stiff_nodes: 0,
             factor_nnz: 0,
             rib_columns: Vec::new(),
+            rib_heights: Vec::new(),
             ex: [board.grain_angle.cos(), board.grain_angle.sin()],
             ey: [-board.grain_angle.sin(), board.grain_angle.cos()],
             gx0: 0.0,
@@ -439,6 +442,28 @@ impl Plate {
 
     fn to_grid(&self, p: Vec2) -> Vec2 {
         Vec2 { x: p.x * self.ex[0] + p.y * self.ex[1], y: p.x * self.ey[0] + p.y * self.ey[1] }
+    }
+
+    /// The ribs as built: for each stretch of a rib under the board, its two ends in piano
+    /// coordinates and its full height in metres.
+    pub fn ribs(&self) -> Vec<(Vec2, Vec2, f64)> {
+        let mut ribs = Vec::new();
+        for (&col, &height) in self.rib_columns.iter().zip(&self.rib_heights) {
+            let mut run: Option<(usize, usize)> = None;
+            for j in 0..=self.ny {
+                let node = if j < self.ny { self.id(col as isize, j as isize) } else { None };
+                match (node, run) {
+                    (Some(a), None) => run = Some((a, a)),
+                    (Some(a), Some((first, _))) => run = Some((first, a)),
+                    (None, Some((first, last))) => {
+                        ribs.push((self.node_position(first), self.node_position(last), height));
+                        run = None;
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        ribs
     }
 
     /// Piano coordinates of an active node.
@@ -580,6 +605,7 @@ impl Plate {
 
         // Ribs: columns of the grid (they run across the grain, which is the grid y direction).
         self.rib_columns.clear();
+        self.rib_heights.clear();
         let mut is_rib = vec![false; nx];
         if board.ribs {
             let mut x = self.gx0 + hx + 0.5 * board.rib_spacing;
@@ -587,6 +613,9 @@ impl Plate {
                 let col = ((x - self.gx0) / hx).round() as usize;
                 if col > 0 && col < nx - 1 && !is_rib[col] {
                     is_rib[col] = true;
+                    // Each rib was planed by hand to its own height.
+                    let rib = self.rib_columns.len() as i32;
+                    self.rib_heights.push(board.rib_height * (1.0 + board.rib_scatter * crate::design::hand(board.serial, 21, rib)));
                     self.rib_columns.push(col);
                 }
                 x += board.rib_spacing;
@@ -641,7 +670,8 @@ impl Plate {
                 // parallel-axis stiffness is recovered through the (soft, cross-grain) board acting
                 // as a flange; phi is the usual composite-section factor.
                 let taper = (end_dist[a] / 0.15).clamp(0.35, 1.0);
-                let rh = board.rib_height * taper;
+                let rib = self.rib_columns.iter().position(|&c| c == i as usize).expect("a rib column");
+                let rh = self.rib_heights[rib] * taper;
                 let bw = board.rib_width;
                 let ea_rib = board.rib_e * bw * rh;
                 let ea_flange = board.ey * h * board.rib_spacing;

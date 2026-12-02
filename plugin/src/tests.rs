@@ -3,6 +3,27 @@
 use super::*;
 use shared::FROM_UI;
 
+/// Atomically claim a fresh test directory, including under parallel starts or PID reuse.
+pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
+impl TempDir {
+    pub(crate) fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("felt-air-test-{}-{serial}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create test directory: {e}"),
+            }
+        }
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
 fn instrument() -> PhysicalPiano {
     instrument_with_demos(Arc::new(Vec::new()))
 }
@@ -194,7 +215,7 @@ fn host_on(at:u32,note:u8,velocity:i32)->HostFixture {
 }
 fn host_off(at:u32,note:u8)->HostFixture {
     (NoteEvent::NoteOff {timing:at,voice_id:None,channel:0,note,velocity:0.5},
-     Some(Input::NoteOff {midi:note as i32,from:FROM_HOST,release:1.0}))
+     Some(Input::NoteOff {midi:note as i32,from:FROM_HOST,release:crate::shared::RELEASE_UNMEASURED}))
 }
 fn host_cc(at:u32,cc:u8,value:f32,expected:Input)->HostFixture {
     (NoteEvent::MidiCC {timing:at,channel:0,cc,value},Some(expected))
@@ -288,11 +309,62 @@ fn real_segments_preserve_ordinary_offsets_and_same_time_order() {
     assert_eq!(measured(&a).action.latest_step,8448);
 }
 #[test]
+fn disabling_recorded_pedals_releases_only_the_player_and_survives_seek() {
+    use piano_engine::midi::{MidiEvent,MidiKind::*};
+    let events=vec![MidiEvent{seconds:0.,kind:NoteOn,a:60,b:64},MidiEvent{seconds:0.,kind:Sustain,a:127,b:0},MidiEvent{seconds:0.,kind:Soft,a:127,b:0},MidiEvent{seconds:0.,kind:Sostenuto,a:127,b:0},MidiEvent{seconds:1.,kind:NoteOff,a:60,b:0}];
+    let d=demo::Demo{score:demo::score::Score::new(&events),events,title:"Pedal practice".into(),note:String::new(),genre:demo::Genre::Other,built_in:false,seconds:1.};
+    let mut p=instrument_with_demos(Arc::new(vec![d]));
+    p.input(Input::Sustain(0.5,FROM_HOST));p.input(Input::PlayDemo(0));p.render_segments(128,||None);
+    assert_eq!(p.shared.sustain.load(Ordering::Relaxed),127);assert!(p.shared.sostenuto.load(Ordering::Relaxed));
+    p.input(Input::DemoPedals(false)); assert_eq!(p.shared.sustain.load(Ordering::Relaxed),64);
+    assert!(!p.shared.soft.load(Ordering::Relaxed) && !p.shared.sostenuto.load(Ordering::Relaxed));
+    assert_ne!(p.shared.held[60].load(Ordering::Relaxed)&FROM_DEMO,0);
+    p.input(Input::SeekDemo(0,0.5));assert_eq!(p.shared.sustain.load(Ordering::Relaxed),64);
+    p.input(Input::DemoPedals(true));assert_eq!(p.shared.sustain.load(Ordering::Relaxed),127);assert!(p.shared.soft.load(Ordering::Relaxed));
+}
+#[test]
+fn pause_freezes_demo_and_seek_resumes_notes_at_destination() {
+    use piano_engine::midi::{MidiEvent,MidiKind::*};
+    let events=vec![MidiEvent{seconds:0.,kind:NoteOn,a:60,b:64},MidiEvent{seconds:0.08,kind:NoteOff,a:60,b:0},MidiEvent{seconds:0.1,kind:NoteOn,a:67,b:72},MidiEvent{seconds:0.5,kind:NoteOff,a:67,b:0}];
+    let track=demo::Demo{score:demo::score::Score::new(&events),events,title:"Transport".into(),note:String::new(),genre:demo::Genre::Other,built_in:false,seconds:0.5};
+    let mut p=instrument_with_demos(Arc::new(vec![track]));
+    p.input(Input::PlayDemo(0));p.render_segments(128,||None);
+    p.input(Input::PauseDemo(0,true));p.render_segments(128,||None);
+    assert_eq!(p.player.frame,128);assert!(p.player.paused);assert_eq!(p.shared.held[60].load(Ordering::Relaxed)&FROM_DEMO,0);
+    p.input(Input::SeekDemo(0,0.25));p.render_segments(128,||None);
+    assert_eq!(p.player.frame,12000);assert_eq!(p.shared.held[67].load(Ordering::Relaxed)&FROM_DEMO,0);
+    p.input(Input::PauseDemo(0,false));p.render_segments(128,||None);
+    assert_eq!(p.player.frame,12128);assert_eq!(p.shared.held[67].load(Ordering::Relaxed)&FROM_DEMO,FROM_DEMO);
+}
+#[test]
+fn practice_speed_scales_event_deadlines_not_engine_frames() {
+    use piano_engine::midi::{MidiEvent,MidiKind::*};
+    for speed in [50u8,75,100,125,150] {
+        let events=vec![MidiEvent{seconds:0.0025,kind:NoteOn,a:67,b:80},MidiEvent{seconds:1.0,kind:NoteOff,a:67,b:0}];
+        let track=demo::Demo{score:demo::score::Score::new(&events),events,title:"Speed".into(),note:String::new(),genre:demo::Genre::Other,built_in:false,seconds:1.0};
+        let mut p=instrument_with_demos(Arc::new(vec![track]));
+        p.input(Input::NoteOn {midi:60,velocity:80,from:FROM_HOST});
+        p.input(Input::DemoSpeed(speed));p.input(Input::PlayDemo(0));
+        let boundary=12000_usize.div_ceil(speed as usize);
+        for _ in 0..boundary {p.render_segments(1,||None);}
+        assert_eq!(p.player.next,0); // an event at block end belongs to the next block
+        assert_eq!(measured(&p).action.latest_step,boundary as u64);
+        p.render_segments(1,||None);assert_eq!(p.player.next,1);
+        assert_ne!(p.shared.held[67].load(Ordering::Relaxed)&FROM_DEMO,0);
+        assert_eq!(p.player.frame*100+p.player.subframe,(boundary as u64+1)*u64::from(speed));
+        p.input(Input::PauseDemo(0,true));p.input(Input::SeekDemo(0,0.25));p.render_segments(13,||None);
+        assert_eq!((p.player.frame,p.player.subframe),(12000,0));
+        p.input(Input::PauseDemo(0,false));p.render_segments(13,||None);
+        assert_eq!(p.player.frame*100+p.player.subframe,1200000+13*u64::from(speed));
+    }
+}
+
+#[test]
 fn real_segments_deliver_terminal_notes_and_pedals_once_without_demo_or_extra_frames() {
     let seconds=TIMING_BLOCK as f64/48_000.0;
     assert_eq!((seconds*48_000.0) as u64,TIMING_BLOCK as u64,"exact fixture sample");
-    let demos=Arc::new(vec![demo::Demo {title:"Terminal sample fixture".into(),note:"In-memory; no device or file".into(),
-        events:vec![piano_engine::midi::MidiEvent {seconds,kind:piano_engine::midi::MidiKind::NoteOn,a:72,b:80}],seconds}]);
+    let demos=Arc::new(vec![demo::Demo {genre:demo::Genre::Other,built_in:false,title:"Terminal sample fixture".into(),note:"In-memory; no device or file".into(),
+        score:demo::score::Score::new(&[]),events:vec![piano_engine::midi::MidiEvent {seconds,kind:piano_engine::midi::MidiKind::NoteOn,a:72,b:80}],seconds}]);
     let (mut a,mut b)=timing_pair(demos);
     a.input(Input::PlayDemo(0));b.input(Input::PlayDemo(0));
     let n=TIMING_BLOCK as u32;

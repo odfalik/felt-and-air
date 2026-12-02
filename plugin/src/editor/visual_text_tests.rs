@@ -26,6 +26,29 @@ fn actual_header(f:&Fixture,name:&str)->Rect {
     assert_eq!(found.len(),1,"one actual header response required: {name}");
     found[0].1
 }
+#[test]
+fn inspect_setup_controls_stays_open_until_a_metric_is_chosen() {
+    let mut f=Fixture::new(vec2(1280.,1200.)); f.state.tab=4;
+    f.ctx.style_mut(|style|style.spacing.combo_height=900.); f.settle();
+    let locate=|f:&mut Fixture,name:&str| painted_text(&f.frame(vec![])).into_iter().find_map(|(t,c)|{
+        let r=t.visual_bounding_rect().intersect(c).intersect(f.screen());
+        (t.galley.job.text==name && r.is_positive()).then(||r.center())
+    });
+    let trigger=locate(&mut f,"Damper lift").unwrap(); f.click_at(trigger); f.settle();
+    let mut group=locate(&mut f,"Setup controls");
+    for _ in 0..6 {
+        if group.is_some(){break;}
+        let texts=painted_text(&f.frame(vec![]));
+        let point=texts.iter().find_map(|(t,c)|{let name=&t.galley.job.text; let r=t.visual_bounding_rect().intersect(*c); (r.is_positive() && ["Hammer lift","Shank flex","Wire damping rate","Soundboard","Render load"].contains(&name.as_str())).then(||r.center())}).expect("open signal menu");
+        f.wheel(point,MouseWheelUnit::Point,360.); group=locate(&mut f,"Setup controls");
+    }
+    let group=group.expect("reachable setup group"); f.click_at(group);
+    for _ in 0..12 {f.frame(vec![]);}
+    let value=locate(&mut f,"Room length").expect("expanding must not dismiss the metric popup");
+    f.click_at(value); f.settle();
+    assert!(locate(&mut f,"Setup controls").is_none());
+    assert!(locate(&mut f,"Room length").is_some());
+}
 fn select_category(f:&mut Fixture,tab:usize) {
     f.state.tab=tab;
     f.state.active_param=PARAMS.iter().position(|p|p.tab==tab).unwrap();
@@ -33,7 +56,7 @@ fn select_category(f:&mut Fixture,tab:usize) {
 }
 fn check_header_text(f:&Fixture,output:&FullOutput) {
     let texts=painted_text(output);
-    let labels=vec![("header:diagnostics","Diagnostics")];
+    let labels=vec![("category:4","Inspect")];
     for (key,label) in labels {
         let response=actual_header(f,key);
         let matching:Vec<_>=texts.iter().filter(|(text,_)|text.galley.job.text==label && text.visual_bounding_rect().intersects(response)).collect();
@@ -126,7 +149,7 @@ fn unified_room_strings_and_soundboard_canvases_render_within_viewport() {
             let vis = clip.intersect(f.screen());
             assert!(inside(panel, vis), "Strings canvas overflows viewport: {size:?}");
             let texts = painted_text(&out);
-            assert!(seen_text(&texts, "Agraffe", panel, vis));
+            assert!(seen_text(&texts, "Hammer strike  ↔", panel, vis));
             assert!(seen_text(&texts, "Bridge", panel, vis));
 
             // Tab 3: Unified Soundboard
@@ -231,7 +254,7 @@ fn selector_catalog_unsettled(size:Vec2)->(Fixture,[String;2]) {
     piano_engine::midi::lead_notes_by_flight(&mut events,params.options().let_off_mm*1e-3,
         |velocity|piano_engine::midi_velocity_to_hammer_speed(velocity));
     let seconds=events.last().unwrap().seconds;
-    let demos=Arc::new(names.iter().map(|title|Demo {title:title.clone(),
+    let demos=Arc::new(names.iter().map(|title|Demo {score:crate::demo::score::Score::new(&events),genre:crate::demo::Genre::Other,built_in:false,title:title.clone(),
         note:"In-memory parsed MIDI fixture; never played".into(),events:events.clone(),seconds}).collect());
     (Fixture::catalog(size,params,demos,setups),names)
 }

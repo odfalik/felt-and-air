@@ -1,29 +1,5 @@
 use super::*;
-use std::{
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-struct Temp(PathBuf);
-impl Temp {
-    fn new() -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "felt-bake-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&p).unwrap();
-        Self(p)
-    }
-}
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::tests::TempDir as Temp;
 fn smoke() -> BakeRequest {
     BakeRequest {
         setup: Setup::default(),

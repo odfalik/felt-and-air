@@ -13,6 +13,97 @@ const RAY_VERT: Color32 = Color32::from_rgb(112, 168, 206);
 const LID_COLOR: Color32 = Color32::from_rgb(212, 174, 114);
 const FLOOR_LINE: Color32 = Color32::from_rgb(118, 124, 126);
 
+/// Shared by plan dragging and edits to either axis of a position knob.
+pub(super) fn bounded_position(room:&piano_engine::design::RoomDesign,poly:&[EngineVec2],listener:bool,x:f64,y:f64)->EngineVec2 {
+    let offset=if listener {0.} else {0.70};
+    let c=clamp_point_to_polygon(poly,EngineVec2{x:x+offset,y:y+offset},if listener {0.30} else {0.85});
+    EngineVec2{x:(c.x-offset).clamp(0.2,room.lx-if listener {0.2} else {1.5}),y:(c.y-offset).clamp(0.2,room.ly-if listener {0.2} else {1.6})}
+}
+
+// Allocate both orthographic views by their real metre spans, with one shared scale.
+fn projection_frames(inner: Rect, lx: f64, ly: f64, height: f64) -> (Rect, Rect, Vec2, f32) {
+    let gap = 12.0_f32.min(inner.height() * 0.1);
+    let pad = vec2(26.0_f32.min(inner.width() * 0.1), 22.0_f32.min((inner.height() - gap) * 0.125));
+    let metre_height = (inner.height() - gap - 4.0 * pad.y).max(0.0);
+    let scale = ((inner.width() - 2.0 * pad.x).max(0.0) / lx.max(0.5) as f32)
+        .min(metre_height / (ly.max(0.5) + height.max(0.5)) as f32);
+    let plan_height = ly as f32 * scale + 2.0 * pad.y;
+    let plan = Rect::from_min_size(inner.min, vec2(inner.width(), plan_height));
+    let elevation = Rect::from_min_max(pos2(inner.left(), plan.bottom() + gap), inner.max);
+    (plan, elevation, pad, scale)
+}
+
+// Both engine room outlines are visible from their near-left vertex, including the
+// deformed L-alcove. A fan fills their actual boundaries without filling the alcove notch.
+fn floor_fill(points: &[Pos2], color: Color32) -> epaint::Mesh {
+    let mut mesh = epaint::Mesh::default();
+    for &point in points { mesh.colored_vertex(point, color); }
+    for i in 1..points.len().saturating_sub(1) { mesh.add_triangle(0, i as u32, i as u32 + 1); }
+    mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn xy_edits_stay_in_the_current_floor_plan() {
+        for shape in [0.,1.] { for (splay,skew) in [(0.,0.),(0.24,0.),(-0.08,0.20)] {
+            let room=piano_engine::make_grand(&GrandOptions{room_shape:shape,wall_splay:splay,wall_skew:skew,..Default::default()}).room;
+            let poly=room.floor_polygon();
+            for listener in [true,false] { for (x,y) in [(100.,2.),(2.,100.),(-3.,4.),(4.,-3.),(100.,100.)] {
+                let q=bounded_position(&room,&poly,listener,x,y);let off=if listener {0.}else{0.7};
+                assert!(q.x>=0.2 && q.y>=0.2 && q.x<=room.lx-if listener {0.2}else{1.5} && q.y<=room.ly-if listener {0.2}else{1.6});
+                assert!(piano_engine::design::point_in_polygon(&poly, EngineVec2{x:q.x+off,y:q.y+off}),"shape={shape} target={x},{y}");
+            }}
+        }}
+    }
+    #[test]
+    fn uniform_room_projection_fits_both_views_at_all_ceiling_heights() {
+        for size in [vec2(802.0, 536.0), vec2(411.0, 222.0)] {
+            for ceiling in [2.2, 4.0, 15.0] {
+                let options = GrandOptions { room_lz: ceiling, ceiling_slope_deg: 12.0, ..Default::default() };
+                let room = piano_engine::make_grand(&options).room;
+                let height = room.ceiling_z_at(0.0).max(room.ceiling_z_at(room.lx)).max(room.lz);
+                let inner = Rect::from_min_max(pos2(14.0, 12.0), pos2(size.x - 14.0, size.y - 24.0));
+                let (plan, elevation, pad, scale) = projection_frames(inner, room.lx, room.ly, height);
+                assert!(scale.is_finite() && scale > 0.0 && inner.contains_rect(plan) && inner.contains_rect(elevation));
+                for (view, vertical_metres) in [(plan, room.ly), (elevation, height)] {
+                    let available = view.shrink2(pad);
+                    assert!(room.lx as f32 * scale <= available.width() + 0.001);
+                    assert!(vertical_metres as f32 * scale <= available.height() + 0.001);
+                }
+            }
+        }
+    }
+    #[test]
+    fn floor_fill_matches_actual_room_polygon_with_splay_and_skew() {
+        let cross = |a: Pos2, b: Pos2, c: Pos2| (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
+        for shape in [0.0, 1.0] {
+            for splay in [-0.30, -0.15, 0.0, 0.15, 0.30] {
+                for skew in [-0.25, -0.125, 0.0, 0.125, 0.25] {
+                    let options = GrandOptions { room_shape: shape, wall_splay: splay, wall_skew: skew, ..Default::default() };
+                    let polygon = piano_engine::make_grand(&options).room.floor_polygon();
+                    let points: Vec<_> = polygon.iter().map(|p| pos2(p.x as f32, p.y as f32)).collect();
+                    let mesh = floor_fill(&points, Color32::WHITE);
+                    assert_eq!(mesh.vertices.iter().map(|v| v.pos).collect::<Vec<_>>(), points);
+                    assert_eq!(mesh.indices.len(), (points.len()-2)*3);
+                    let mut area = 0.0;
+                    for triangle in mesh.indices.chunks_exact(3) {
+                        let [a,b,c] = [points[triangle[0] as usize], points[triangle[1] as usize], points[triangle[2] as usize]];
+                        let twice_area = cross(a,b,c);
+                        assert!(twice_area > 0.0, "overlapping/outside fan at shape={shape} splay={splay} skew={skew}");
+                        area += twice_area;
+                        let centre = EngineVec2 { x: (a.x+b.x+c.x) as f64/3.0, y: (a.y+b.y+c.y) as f64/3.0 };
+                        assert!(piano_engine::design::point_in_polygon(&polygon, centre));
+                    }
+                    let polygon_area: f32 = points.iter().zip(points.iter().cycle().skip(1)).map(|(a,b)| a.x*b.y-a.y*b.x).sum();
+                    assert!((area-polygon_area).abs() < 0.0001);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn paint(
     state: &mut State,
     ui: &mut Ui,
@@ -37,37 +128,14 @@ pub(super) fn paint(
 
     let footer_h = 24.0;
     let inner = Rect::from_min_max(r.min + vec2(14.0, 12.0), r.max - vec2(14.0, footer_h));
-    let gap = 12.0;
-    let plan_h = ((inner.height() - gap) * 0.61).max(110.0);
-    let elev_h = (inner.height() - gap - plan_h).max(80.0);
-
-    let plan_box = Rect::from_min_size(inner.min, vec2(inner.width(), plan_h));
-    let elev_box = Rect::from_min_size(
-        pos2(inner.left(), plan_box.bottom() + gap),
-        vec2(inner.width(), elev_h),
-    );
-
-    // Subtle section backgrounds
+    let poly = room.floor_polygon();
+    let max_z = room.ceiling_z_at(0.0).max(room.ceiling_z_at(room.lx)).max(room.lz).max(2.2);
+    let (plan_box, elev_box, pad, plan_scale) = projection_frames(inner, room.lx, room.ly, max_z);
     let sub_bg = Color32::from_rgb(27, 32, 35);
     p.rect_filled(plan_box, 6.0, sub_bg);
     p.rect_filled(elev_box, 6.0, sub_bg);
-
-    let poly = room.floor_polygon();
-    let max_z = room
-        .ceiling_z_at(0.0)
-        .max(room.ceiling_z_at(room.lx))
-        .max(room.lz)
-        .max(2.2);
-
-    // Compute coupled horizontal scale so Floor Plan and Side Elevation align cleanly along X!
-    let plan_pad = vec2(26.0, 22.0);
-    let elev_pad = vec2(26.0, 22.0);
-    let plan_avail = plan_box.shrink2(plan_pad);
-    let elev_avail = elev_box.shrink2(elev_pad);
-
-    let scale_x_plan = plan_avail.width() / room.lx.max(0.5) as f32;
-    let scale_y_plan = plan_avail.height() / room.ly.max(0.5) as f32;
-    let plan_scale = scale_x_plan.min(scale_y_plan).max(4.0);
+    let plan_avail = plan_box.shrink2(pad);
+    let elev_avail = elev_box.shrink2(pad);
 
     let plan_w = room.lx as f32 * plan_scale;
     let plan_rect_h = room.ly as f32 * plan_scale;
@@ -81,17 +149,10 @@ pub(super) fn paint(
         )
     };
 
-    // Elevation uses the exact same X span if vertical fits nicely, otherwise uniform fit
-    let elev_scale_x = elev_avail.width() / room.lx.max(0.5) as f32;
-    let elev_scale_z = elev_avail.height() / max_z as f32;
-    let elev_scale = elev_scale_x.min(elev_scale_z).max(4.0);
-    // Align X with floor plan when plan_scale <= elev_scale_x, else center cleanly
-    let (elev_sx, elev_ox) = if plan_w <= elev_avail.width() + 1.0 && elev_avail.height() / max_z as f32 >= plan_scale * 0.45 {
-        (plan_scale, plan_origin_x)
-    } else {
-        (elev_scale, elev_avail.center().x - 0.5 * room.lx as f32 * elev_scale)
-    };
-    let elev_sz = (elev_avail.height() / max_z as f32).min(elev_sx * 1.35).max(elev_scale);
+    // Metres have the same size in x, y and z: changing the ceiling cannot squash a piano.
+    let elev_sx = plan_scale;
+    let elev_sz = plan_scale;
+    let elev_ox = plan_origin_x;
     let elev_floor_y = elev_avail.bottom() - 2.0;
     let to_elev = |x: f64, z: f64| -> Pos2 {
         pos2(
@@ -122,25 +183,16 @@ pub(super) fn paint(
     p.text(
         plan_box.left_top() + vec2(10.0, 6.0),
         Align2::LEFT_TOP,
-        format!("FLOOR PLAN · {}", room.shape.name().to_uppercase()),
+        format!("FLOOR PLAN · {}", room.plan_name().to_uppercase()),
         FontId::proportional(10.0),
         MUTED,
     );
 
     let poly_pts: Vec<Pos2> = poly.iter().map(|v| to_plan(v.x, v.y)).collect();
-    // Soft interior floor fill
+    // The floor and walls use the same engine vertices, including splay and skew.
     if poly_pts.len() >= 3 {
-        // Fan/ear triangulation isn't safe for concave L-alcove with convex_polygon, so draw clean floor tint on bbox or sub-rects
-        if room.shape == piano_engine::design::RoomShape::LAlcove {
-            let r1 = Rect::from_two_pos(to_plan(0.0, 0.0), to_plan(room.lx, 0.62 * room.ly));
-            let r2 = Rect::from_two_pos(to_plan(0.0, 0.62 * room.ly), to_plan(0.60 * room.lx, room.ly));
-            let fill = if o.room_enabled { Color32::from_rgb(35, 42, 46) } else { Color32::from_rgb(30, 35, 38) };
-            p.rect_filled(r1, 0.0, fill);
-            p.rect_filled(r2, 0.0, fill);
-        } else {
-            let fill = if o.room_enabled { Color32::from_rgb(35, 42, 46) } else { Color32::from_rgb(30, 35, 38) };
-            p.add(Shape::convex_polygon(poly_pts.clone(), fill, Stroke::NONE));
-        }
+        let fill = if o.room_enabled { Color32::from_rgb(35, 42, 46) } else { Color32::from_rgb(30, 35, 38) };
+        p.add(Shape::mesh(floor_fill(&poly_pts, fill)));
         // Wall absorption acoustic-treatment cushion inside the walls
         if o.room_enabled {
             let absorb_alpha = (o.room_absorption as f32 / 0.7).clamp(0.08, 1.0);
@@ -268,17 +320,9 @@ pub(super) fn paint(
             let delta = hit.drag_delta();
             let dx = delta.x as f64 / plan_scale as f64;
             let dy = -delta.y as f64 / plan_scale as f64;
-            if is_listener {
-                let raw = EngineVec2 { x: o.listener_x + dx, y: o.listener_y + dy };
-                let clamped = clamp_point_to_polygon(&poly, raw, 0.30);
-                o.listener_x = clamped.x.clamp(0.2, room.lx - 0.2);
-                o.listener_y = clamped.y.clamp(0.2, room.ly - 0.2);
-            } else {
-                let raw_c = EngineVec2 { x: o.piano_x + 0.70 + dx, y: o.piano_y + 0.70 + dy };
-                let clamped = clamp_point_to_polygon(&poly, raw_c, 0.85);
-                o.piano_x = (clamped.x - 0.70).clamp(0.2, (room.lx - 1.5).max(0.2));
-                o.piano_y = (clamped.y - 0.70).clamp(0.2, (room.ly - 1.6).max(0.2));
-            }
+            let (x,y)=if is_listener {(o.listener_x,o.listener_y)}else{(o.piano_x,o.piano_y)};
+            let q=bounded_position(&room,&poly,is_listener,x+dx,y+dy);
+            if is_listener {(o.listener_x,o.listener_y)=(q.x,q.y);}else{(o.piano_x,o.piano_y)=(q.x,q.y);}
             let field = match (is_listener, dx.abs() >= dy.abs()) {
                 (true, true) => "Listener position, along the keyboard",
                 (true, false) => "Listener position, along the strings",
@@ -535,7 +579,7 @@ pub(super) fn paint(
 
     if changed {
         state.apply_options(setter, &o);
-        state.preset = "Custom settings".into();
+        state.preset = "Custom setup".into();
     }
 
     // ─────────────────────────── FOOTER SUMMARY ───────────────────────────
@@ -557,18 +601,20 @@ pub(super) fn paint(
             o.room_lx,
             o.room_ly,
             o.room_lz,
-            room.shape.name(),
+            room.plan_name(),
             slope_txt,
             lid_txt
         ),
         FontId::proportional(10.5),
         MUTED,
     );
-    p.text(
-        pos2(r.right() - 14.0, r.bottom() - 6.0),
-        Align2::RIGHT_BOTTOM,
-        "Drag piano, listener, corners, lid, or ceiling",
-        FontId::proportional(10.0),
-        Color32::from_gray(118),
-    );
+    if r.width() >= 650.0 {
+        p.text(
+            pos2(r.right() - 14.0, r.bottom() - 6.0),
+            Align2::RIGHT_BOTTOM,
+            "Drag piano, listener, corners, lid, or ceiling",
+            FontId::proportional(10.0),
+            Color32::from_gray(118),
+        );
+    }
 }

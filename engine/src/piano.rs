@@ -16,7 +16,7 @@ pub use action_observer::{ActionContact, ActionPhase, ActionPose, ActionPoseReco
 use action_observer::{ActionObserver, FORCE_OBSERVED, KEY_DOWN, SHANK_OBSERVED};
 
 use crate::acoustics::Radiation;
-use crate::action_contact::{felt, RAIL_REFERENCE, STOP_REFERENCE};
+use crate::action_contact::{felt, CLOTH_REFERENCE, CUSHION_REFERENCE, RAIL_REFERENCE, STOP_REFERENCE};
 use crate::design::*;
 use crate::plate::{Attachment, Coupling, Interp, Plate};
 use std::cell::UnsafeCell;
@@ -91,6 +91,13 @@ struct StringRt {
     damp_land: f64,
     /// dt^2 * resting damper force per node / node mass, at full engagement.
     press_k: f64,
+    /// What the bridge carries of the damper's weight while the string sleeps under it, and
+    /// the settling string's own steady force on the bridge, from which that is taken.
+    rest_force: f64,
+    rest_seen: f64,
+    /// Share of the damper's weight this string carries. A new instrument starts unloaded and
+    /// silent; the weight settles on over the first second or so a string is awake.
+    load: f64,
     /// Recent size of the bridge motion at this string.
     end_peak: f64,
     /// Partial used to fit the grid dispersion.
@@ -147,6 +154,24 @@ struct NoteRt {
     kv: f64,
     k_force: f64,
     k_slow: f64,
+    // Fastest the key may rise during this release: the finger is still on it.
+    finger_v: f64,
+    // When and how fast the key was last struck, to judge an unmeasured release.
+    on_step: u64,
+    on_speed: f64,
+    // This key's own regulation: no two keys of a real action return quite alike.
+    up_scale: f64,
+    cloth_scale: f64,
+    // Under this key's shifted (una corda) hammer: felt hardness x normal, and how far its
+    // edge leaves the first string of a trichord.
+    soft_hardness: f64,
+    soft_miss: f64,
+    // Strike direction away from the board's normal, and how far each string of this key
+    // is turned aside when the shifted hammer meets it on the wall of a worn groove.
+    tilt: f64,
+    soft_tilt: [f64; 3],
+    rest_offset: f64,
+    fall_scale: f64,
     // Hammer on its way back: distance below the string and speed downward.
     returning: bool,
     checked: bool,
@@ -160,6 +185,13 @@ struct NoteRt {
     damper_vel: f64,
     thump: f64,
     thump_at: Interp,
+}
+
+/// How much of the una corda's effect a key gets. ASSUMED voicing, not measured: treble
+/// hammers carry thin, dense felt with little soft shoulder, and their close-set strings
+/// stay partly under the shifted hammer, so the pedal does less toward the top.
+fn una_corda_reach(midi: i32) -> f64 {
+    1.0 - 0.9 * ((midi - 72) as f64 / 24.0).clamp(0.0, 1.0)
 }
 
 /// A buffer several threads work on at once, each on its own part.
@@ -365,7 +397,8 @@ impl Shared {
 
         if !s.awake {
             // A damped string absorbs what the bridge sends into it: characteristic impedance.
-            *end_force = if s.attached { -k * s.z0 * v_n } else { 0.0 };
+            // It still lies bent under its damper's weight, and the bridge still carries that.
+            *end_force = if s.attached { -k * s.z0 * v_n + s.rest_force } else { 0.0 };
             return;
         }
         // Nodes -1..=n+1, i.e. index l+1 holds node l.
@@ -438,6 +471,9 @@ impl Shared {
         }
 
         // Damper felt.
+        if s.load < 1.0 && s.press_k > 0.0 {
+            s.load = (s.load + k / 1.5).min(1.0);
+        }
         if s.damp_rate != s.damp_target {
             // Felt takes a few milliseconds to seat or to let go.
             // Grounded contact approximation retained unchanged. Key return sets
@@ -452,7 +488,7 @@ impl Shared {
             // The damper rests on the string (toward the board) and soaks up its motion: viscous,
             // backward Euler so that it is stable at any strength.
             let scale = (1.0 + s.s0k) / (1.0 + s.s0k + 2.0 * k * s.damp_rate);
-            let press = s.press_k * s.damp_rate / self.damp_max;
+            let press = s.press_k * s.load * s.damp_rate / self.damp_max;
             for x in &mut vn[s.dmp0 + 1..s.dmp1 + 1] {
                 *x = (*x - press) * scale;
             }
@@ -536,6 +572,10 @@ pub struct Snapshot {
     /// Focus note real-time simulation telemetry (copied at 30 Hz, zero audio-step work).
     /// Damper lift: 0.0 resting on wire .. 1.0 fully lifted.
     pub damper_lift: f32,
+    /// Focus wire: current damping rate (1/s), tension change (N), key speed (m/s).
+    pub wire_damping: f32,
+    pub wire_tension_change: f32,
+    pub key_speed: f32,
     /// Focus note damper contact span [start, end] normalized along speaking length (0..1).
     /// [0.0, 0.0] when the note has no damper (high treble).
     pub damper_span: [f32; 2],
@@ -559,6 +599,7 @@ impl Default for Snapshot {
         Self {
             board: Vec::new(),
             string_level: Vec::new(),
+            wire_damping:0., wire_tension_change:0., key_speed:0.,
             shape: [Vec::new(), Vec::new(), Vec::new()],
             shape_nodes: [0; 3],
             hammer_force: [0.0; 3],
@@ -808,6 +849,9 @@ impl Piano {
                     damped_steps: 0,
                     damp_land: 1.0,
                     press_k,
+                    rest_force: 0.0,
+                    rest_seen: 0.0,
+                    load: 0.0,
                     end_peak: 0.0,
                     fit_partial: fit_q,
                     f0: sd.f0,
@@ -906,6 +950,21 @@ impl Piano {
                 kv: 0.0,
                 k_force: 0.0,
                 k_slow: 0.0,
+                finger_v: f64::INFINITY,
+                on_step: 0,
+                on_speed: 0.0,
+                up_scale: 1.0 + d.irregularity * 0.12 * hand(d.serial, 1, nd.midi),
+                cloth_scale: 1.0 + d.irregularity * 0.25 * hand(d.serial, 2, nd.midi),
+                soft_hardness: 1.0 + una_corda_reach(nd.midi) * (d.action.soft_pedal_hardness - 1.0),
+                soft_miss: una_corda_reach(nd.midi) * d.action.soft_pedal_miss,
+                tilt: nd.hammer_tilt,
+                soft_tilt: std::array::from_fn(|i| {
+                    // Which wall of which groove a string lands on is this hammer's own wear.
+                    let r = hand(d.serial, 7, nd.midi * 4 + i as i32);
+                    una_corda_reach(nd.midi) * d.action.soft_pedal_tilt * (0.5 + 0.5 * r.abs()) * r.signum()
+                }),
+                rest_offset: d.irregularity * 0.0015 * hand(d.serial, 3, nd.midi),
+                fall_scale: 0.90 + d.irregularity.min(1.2) * 0.08 * hand(d.serial, 4, nd.midi),
                 returning: false,
                 checked: false,
                 hy: 0.0,
@@ -1146,7 +1205,7 @@ impl Piano {
         // A sleeping string lies under its damper, pressed slightly out of line. Wake it in that
         // shape (the string's tension against the damper's weight, solved along the string), so
         // that lifting the damper lets it go.
-        let press = s.press_k * s.damp_rate / self.sh.damp_max;
+        let press = s.press_k * s.load * s.damp_rate / self.sh.damp_max;
         if press > 0.0 && s.n > 2 {
             let scratch = self.nodes(&self.sh.v[self.vb() ^ 1], s); // overwritten by the next step anyway
             // a_t (-d[l-1] + 2 d[l] - d[l+1]) = -press on the damper's nodes, d = 0 at both ends.
@@ -1185,6 +1244,9 @@ impl Piano {
 
     fn sleep(&mut self, index: usize) {
         let s = &mut self.strings_mut()[index];
+        // The bridge keeps carrying what it was carrying of the damper's weight, so falling
+        // asleep is as silent as waking. Without that weight there is nothing to keep.
+        s.rest_force = if s.press_k * s.load > 0.0 { s.rest_seen } else { 0.0 };
         for buf in [&self.sh.u, &self.sh.v[0], &self.sh.v[1]] {
             unsafe { std::slice::from_raw_parts_mut(buf.ptr().add(s.off - 1), s.n + 3).fill(0.0) };
         }
@@ -1229,6 +1291,8 @@ impl Piano {
         self.pristine = Pristine::Disabled; // Even speed 0 wakes the bent, preloaded string.
         let mut n = self.notes[ni].clone();
         n.key_down = true;
+        n.on_step = self.step_count;
+        n.on_speed = speed;
         for i in 0..n.total {
             self.wake(n.first + i);
             let s = &mut self.strings_mut()[n.first + i];
@@ -1303,6 +1367,7 @@ impl Piano {
         // the simulated key coordinate reaches the regulated contact point.
         n.key_phase = 3;
         n.kv = -0.15 * release_speed;
+        n.finger_v = self.action.finger_ride * release_speed;
         n.k_force = 0.0;
         if n.checked {
             // the backcheck lets the hammer go
@@ -1316,6 +1381,18 @@ impl Piano {
             }
         }
         self.refresh_damper(ni);
+    }
+
+    /// A plausible release speed for a key whose release was not measured, as most MIDI
+    /// files and keyboards leave it. Harder and shorter notes are let go faster, and no two
+    /// fingers lift alike. Deterministic for a given performance.
+    pub fn natural_release(&self, midi: i32) -> f64 {
+        let Some(ni) = self.note_of_midi[(midi & 127) as usize] else { return 1.0 };
+        let n = &self.notes[ni];
+        let held = self.step_count.saturating_sub(n.on_step) as f64 * self.k;
+        let lift = 0.62 + 0.20 * n.on_speed.clamp(0.0, 5.0) + 0.5 * (-held / 0.12).exp();
+        let finger = 1.0 + 0.14 * hand(0.0, n.on_step as u32 ^ 0x5bd1_e995, midi);
+        (lift * finger).clamp(0.45, 2.2)
     }
 
     /// Single physical owner of string damping: maps continuous `n.damper_pos` (0 = resting,
@@ -1333,7 +1410,15 @@ impl Piano {
         for i in first..first + total {
             let s = &self.strings()[i];
             if !s.has_damper { continue; }
-            if target < self.sh.damp_max && !s.sideways { self.wake(i); }
+            if target < self.sh.damp_max && !s.sideways && !s.awake {
+                // First tray lift: the felt was resting on an unplayed string. Seed
+                // a small trapped bend instead of waking the whole choir ruler-flat.
+                // Later lifts use the accumulated load; strikes wake via note_on.
+                if s.load == 0.0 && s.press_k > 0.0 && self.pedal_pos > 0.34 {
+                    self.strings_mut()[i].load = 0.12;
+                }
+                self.wake(i);
+            }
             self.strings_mut()[i].damp_target = target;
         }
     }
@@ -1357,6 +1442,27 @@ impl Piano {
         self.pedal_target = target;
     }
 
+    /// Una corda turns the blow aside. Off its worn grooves a string sits on a groove's wall,
+    /// so the felt pushes it partly along the board as well as into it: more of the blow goes
+    /// into the string's sideways motion, which the bridge drains slowly.
+    fn aim_hammers(&mut self) {
+        let x = (self.soft_pos / 0.45).clamp(0.0, 1.0);
+        let off_groove = x * x * (3.0 - 2.0 * x);
+        for ni in 0..self.notes.len() {
+            let n = &self.notes[ni];
+            if !n.twin {
+                continue;
+            }
+            let (first, count, tilt, aside) = (n.first, n.count, n.tilt, n.soft_tilt);
+            let strings = self.strings_mut();
+            for i in 0..count {
+                let angle = tilt + off_groove * aside[i];
+                strings[first + i].ham_w = angle.cos();
+                strings[first + i + count].ham_w = angle.sin();
+            }
+        }
+    }
+
     /// Advance the physical sustain and soft (una corda) pedal levers at realistic mechanism speeds.
     fn step_pedal(&mut self) {
         let k = self.k;
@@ -1366,6 +1472,7 @@ impl Piano {
             let max_d = 12.0 * k;
             let d = (soft_target - self.soft_pos).clamp(-max_d, max_d);
             self.soft_pos += d;
+            self.aim_hammers();
         }
         if self.pedal_pos == self.pedal_target {
             self.pedal_speed = 0.0;
@@ -1463,9 +1570,12 @@ impl Piano {
         let mut to_case = 0.0;
         if n.key_phase == 1 || n.key_phase == 3 {
             let bottom = felt(n.ky - a.key_travel, n.kv, a.felt_k, a.felt_p, a.felt_c, RAIL_REFERENCE);
-            let rest = felt(-n.ky, -n.kv, a.felt_k, a.felt_p, a.felt_c, RAIL_REFERENCE);
-            let f = n.k_force - a.up_weight - bottom + rest;
+            let rest = felt(-n.ky, -n.kv, a.cloth_k * n.cloth_scale, a.felt_p, a.cloth_c, CLOTH_REFERENCE);
+            let f = n.k_force - a.up_weight * n.up_scale - bottom + rest;
             n.kv += k * f / a.key_mass;
+            if n.key_phase == 3 {
+                n.kv = n.kv.max(-n.finger_v);
+            }
             n.ky += k * n.kv;
             let stop = bottom + rest;
             n.k_slow += (stop - n.k_slow) * k / 0.02; // the steady part is carried by the case without sound
@@ -1477,9 +1587,16 @@ impl Piano {
             }
         }
         if n.returning {
-            let place = if n.key_down { a.check_distance } else { a.rest_distance };
-            let stop = felt(n.hy - place, n.hv, a.stop_k, a.stop_p, a.stop_c, STOP_REFERENCE);
-            n.hv += k * (if a.gravity { 9.81 } else { 0.0 } - stop / n.h_total);
+            // Caught by the backcheck while the key is down; let go, it falls back onto the
+            // sprung repetition lever, slowed a little by its flange.
+            let stop = if n.key_down {
+                felt(n.hy - a.check_distance, n.hv, a.stop_k, a.stop_p, a.stop_c, STOP_REFERENCE)
+            } else {
+                felt(n.hy - a.rest_distance - n.rest_offset, n.hv, a.cushion_k, a.stop_p, a.cushion_c, CUSHION_REFERENCE)
+            };
+            let place = if n.key_down { a.check_distance } else { a.rest_distance + n.rest_offset };
+            let fall = if n.key_down { 1.0 } else { n.fall_scale };
+            n.hv += k * (if a.gravity { 9.81 * fall } else { 0.0 } - stop / n.h_total);
             n.hy += k * n.hv;
             n.h_slow += (stop - n.h_slow) * k / 0.02;
             to_case += stop - n.h_slow;
@@ -1560,10 +1677,19 @@ impl Piano {
         let mut n = self.notes[ni].clone();
         let k = self.k;
         let ns = n.count;
-        let kf = n.h_k * (1.0 + self.soft_pos * (self.action.soft_pedal_hardness - 1.0));
+        // Una corda. Over the first part of the shift the strings leave the grooves they have
+        // worn into the hammer and meet softer felt; over the rest, the hammer's edge slides
+        // off the first string of a trichord.
+        let glide = |x: f64| { let x = x.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) };
+        let kf = n.h_k * (1.0 + glide(self.soft_pos / 0.45) * (n.soft_hardness - 1.0));
         let p = n.h_p;
         let b = k * k / n.h_mass;
-        let skip = if self.soft_pos > 0.5 && ns == 3 { Some(0) } else { None }; // una corda: the shifted hammer misses the first string
+        let miss = if ns == 3 { n.soft_miss * glide((self.soft_pos - 0.4) / 0.5) } else { 0.0 };
+        // What the first string still meets is the hammer's shoulder: softer, and set back
+        // from the crown, so a gentle blow misses it and a hard one grazes it.
+        let hold = [1.0 - miss, 1.0, 1.0];
+        let gap = [self.action.soft_pedal_setback * miss, 0.0, 0.0];
+        let skip = if hold[0] <= 0.0 { Some(0) } else { None };
         if self.action.gravity {
             n.veta -= 9.81 * k * k;
             if n.s_mass > 0.0 {
@@ -1590,10 +1716,10 @@ impl Piano {
             zm[i] = s.zeta_prev;
             c[i] = zn[i] + n.veta - gv - zm[i];
             a[i] = s.ham_a;
-            psi[i] = n.h_mu * kf * zn[i].max(0.0).powf(p) / (2.0 * k);
+            psi[i] = n.h_mu * kf * hold[i] * (zn[i] - gap[i]).max(0.0).powf(p) / (2.0 * k);
             r[i] = c[i] - a[i] * s.force;
             prev += s.force;
-            if Some(i) != skip && (zm[i] > 0.0 || zn[i] > 0.0 || zm[i] + c[i] > 0.0) {
+            if Some(i) != skip && (zm[i] > gap[i] || zn[i] > gap[i] || zm[i] + c[i] > gap[i]) {
                 contact = true;
             }
         }
@@ -1606,11 +1732,12 @@ impl Piano {
                 *total = 0.0;
                 for i in 0..ns {
                     let zp = zm[i] + rr[i];
+                    let (zp, z0) = (zp - gap[i], zm[i] - gap[i]);
                     let (sec, dsec) = if rr[i].abs() < 1e-13 {
-                        (dphi(zm[i] + 0.5 * rr[i]), 0.5 * ddphi(zm[i] + 0.5 * rr[i]))
+                        (hold[i] * dphi(z0 + 0.5 * rr[i]), hold[i] * 0.5 * ddphi(z0 + 0.5 * rr[i]))
                     } else {
-                        let sec = (phi(zp) - phi(zm[i])) / rr[i];
-                        (sec, (dphi(zp) - sec) / rr[i])
+                        let sec = hold[i] * (phi(zp) - phi(z0)) / rr[i];
+                        (sec, (hold[i] * dphi(zp) - sec) / rr[i])
                     };
                     let mut f = sec + psi[i] * rr[i];
                     if Some(i) == skip {
@@ -1757,12 +1884,16 @@ impl Piano {
                 continue;
             }
             s.damped_steps += 1;
-            if s.damped_steps < settle {
-                continue;
-            }
             // Under its damper the string rests bent, so judge by motion, not by shape.
             let v = self.nodes(&self.sh.v[self.vb()], s);
             let v_end = v[s.n];
+            // Its steady pull on the bridge, with the part a dashpot will stand for taken out
+            // and the board's ringing averaged away.
+            let steady = unsafe { *self.sh.end_force.at(i) } + self.k * s.z0 * v_end;
+            s.rest_seen = if s.damped_steps == 1 { steady } else { s.rest_seen + (steady - s.rest_seen) / 32.0 };
+            if s.damped_steps < settle {
+                continue;
+            }
             s.end_peak = v_end.abs().max(0.97 * s.end_peak);
             let moving = (1..s.n).map(|l| (v[l] - v_end * l as f64 / s.n as f64).abs()).fold(0.0f64, f64::max);
             if moving < 1e-6 * self.k + 3.0 * s.end_peak && !self.never_sleep {
@@ -2250,6 +2381,7 @@ impl Piano {
         ActionPose { pose_step:step, force_solve_step:force.step,
             eta_m:n.eta, eta_velocity_mps:n.veta/self.k, xi_m:n.xi, xi_velocity_mps:n.vxi/self.k,
             hy_m:n.hy, hv_mps:n.hv, ky_m:n.ky, kv_mps:n.kv,
+            damper_lift:n.damper_pos,
             string_along_m:along, force_n:force.wires,
             flags,
             key_phase:n.key_phase, phase }
@@ -2260,6 +2392,7 @@ impl Piano {
         Snapshot {
             board: vec![0.0; self.sh.plate.grid_size],
             string_level: vec![0.0; self.strings().len()],
+            wire_damping:0., wire_tension_change:0., key_speed:0.,
             shape: [vec![0.0; max_n], vec![0.0; max_n], vec![0.0; max_n]],
             shape_nodes: [0; 3],
             hammer_force: [0.0; 3],
@@ -2323,6 +2456,7 @@ impl Piano {
         snap.shape_nodes = [0; 3];
         snap.hammer_force = [0.0; 3];
         snap.damper_lift = 0.0;
+        snap.wire_damping=0.; snap.wire_tension_change=0.; snap.key_speed=0.;
         snap.damper_span = [0.0, 0.0];
         snap.key_depression = 0.0;
         snap.shank_flex_m = 0.0;
@@ -2331,6 +2465,9 @@ impl Piano {
         let n = &self.notes[ni];
         snap.key_depression = (n.ky / self.action.key_travel.max(1e-6)).clamp(0.0, 1.0) as f32;
         snap.damper_lift = n.damper_pos as f32;
+        snap.wire_damping=strings[n.first].damp_rate as f32;
+        snap.wire_tension_change=strings[n.first].tension_change as f32;
+        snap.key_speed=n.kv as f32;
         if n.hammer_active && n.s_mass > 0.0 {
             snap.shank_flex_m = (n.eta - n.xi) as f32;
         }
@@ -2339,8 +2476,20 @@ impl Piano {
             let s = &strings[n.first + i];
             let u = self.nodes(&self.sh.u, s);
             snap.shape_nodes[i] = s.n + 1;
+            // A sleeping string still lies bent under its damper's weight: show that shape
+            // (tension against the weight), not a straight line it never takes.
+            let weight = if s.awake || s.rest_force == 0.0 { 0.0 } else { s.press_k * s.load / s.a_t };
             for l in 0..=s.n {
-                snap.shape[i][l] = if s.awake { u[l] as f32 } else { 0.0 };
+                snap.shape[i][l] = if s.awake {
+                    u[l] as f32
+                } else if weight > 0.0 {
+                    let bend: f64 = (s.dmp0..s.dmp1)
+                        .map(|j| if l <= j { l * (s.n - j) } else { j * (s.n - l) } as f64)
+                        .sum::<f64>() / s.n as f64;
+                    (-weight * bend) as f32
+                } else {
+                    0.0
+                };
             }
             snap.hammer_force[i] = s.force as f32;
             if i == 0 {
@@ -2614,12 +2763,13 @@ mod tests {
                     let n = &p.notes[ni];
                     assert!([n.ky, n.kv, n.k_slow, n.hy, n.hv, n.h_slow].iter().all(|x| x.is_finite()));
                     let moving_key = n.key_phase == 1 || n.key_phase == 3;
-                    let place = if n.key_down { p.action.check_distance } else { p.action.rest_distance };
+                    let place = if n.key_down { p.action.check_distance } else { p.action.rest_distance + n.rest_offset };
                     let z = [if moving_key { n.ky - p.action.key_travel } else { 0.0 },
                         if moving_key { -n.ky } else { 0.0 }, if n.returning { n.hy - place } else { 0.0 }];
                     let f = [felt(z[0], n.kv, p.action.felt_k, p.action.felt_p, p.action.felt_c, RAIL_REFERENCE),
-                        felt(z[1], -n.kv, p.action.felt_k, p.action.felt_p, p.action.felt_c, RAIL_REFERENCE),
-                        felt(z[2], n.hv, p.action.stop_k, p.action.stop_p, p.action.stop_c, STOP_REFERENCE)];
+                        felt(z[1], -n.kv, p.action.cloth_k * n.cloth_scale, p.action.felt_p, p.action.cloth_c, CLOTH_REFERENCE),
+                        if n.key_down { felt(z[2], n.hv, p.action.stop_k, p.action.stop_p, p.action.stop_c, STOP_REFERENCE) }
+                        else { felt(z[2], n.hv, p.action.cushion_k, p.action.stop_p, p.action.cushion_c, CUSHION_REFERENCE) }];
                     if let Some(writer) = &mut diagnostic {
                         let key = if moving_key { (f[0] + f[1] - n.k_slow) * (1.0 - p.k / 0.02) } else { 0.0 };
                         let hammer = if n.returning { (f[2] - n.h_slow) * (1.0 - p.k / 0.02) } else { 0.0 };
@@ -3021,7 +3171,8 @@ mod tests {
                     assert_eq!(c.peak_pose.pose_step,c.peak_solve_step+1);
                     assert_eq!(c.peak_pose.force_solve_step,c.peak_solve_step);
                     assert!(c.peak_pose.flags&FORCE_OBSERVED!=0);
-                    if soft { assert_eq!(c.peak_pose.force_n[0],0.0); }
+                    // Una corda: the first string only grazes the hammer's shoulder.
+                    if soft { assert!(c.peak_pose.force_n[0]<0.5*c.peak_pose.force_n[1],"{:?}",c.peak_pose.force_n); }
                 } else if was_positive {
                     let c=p.action_observer.trace.contacts().last().unwrap();
                     assert!(!c.open && c.exit_force_observed);

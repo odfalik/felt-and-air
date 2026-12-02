@@ -38,6 +38,8 @@ pub struct ActionPose {
     pub hy_m: f64,
     pub hv_mps: f64,
     /// Metres key-down / metres per second key-down.
+    /// Damper travel sampled on the same completed solver step as key and hammer.
+    pub damper_lift: f64,
     pub ky_m: f64,
     pub kv_mps: f64,
     /// Actual weighted strike-axis coordinates, including both polarizations.
@@ -219,12 +221,12 @@ impl ActionTrace {
 
 // Source repr(C) calculation, to be confirmed/rejected by a FUTURE compiler gate.
 // Fixed totals remain128 poses /16 contacts;16 metadata slots fit the32KiB cap.
-const _:()=assert!(std::mem::size_of::<ActionPose>()==136);
-const _:()=assert!(std::mem::size_of::<ActionPoseRecord>()==152);
-const _:()=assert!(std::mem::size_of::<ActionContact>()==472);
+const _:()=assert!(std::mem::size_of::<ActionPose>()==144);
+const _:()=assert!(std::mem::size_of::<ActionPoseRecord>()==160);
+const _:()=assert!(std::mem::size_of::<ActionContact>()==496);
 const _:()=assert!(std::mem::size_of::<ActionReturnOrigin>()==64);
 const _:()=assert!(std::mem::size_of::<ActionStroke>()==136);
-const _:()=assert!(std::mem::size_of::<ActionTrace>()==29272);
+const _:()=assert!(std::mem::size_of::<ActionTrace>()==30680);
 const _:()=assert!(std::mem::size_of::<ActionTrace>()<=32*1024);
 
 #[derive(Clone, Copy, Default)]

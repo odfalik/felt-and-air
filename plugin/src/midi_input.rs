@@ -184,7 +184,7 @@ impl Router {
                     emit(Input::NoteOff {
                         midi: note as i32,
                         from: FROM_HOST,
-                        release: if value > 0 { value as f64 / 64.0 } else { 1.0 },
+                        release: physical_piano_plugin::shared::release_from_midi(value),
                     });
                 }
             }

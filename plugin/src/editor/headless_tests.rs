@@ -14,6 +14,9 @@ mod visual_text_tests;
 #[path = "action_export_tests.rs"]
 mod action_export_tests;
 
+#[path = "frame_tests.rs"]
+mod frame_tests;
+
 // Run this crate's UI suite with --test-threads=1: unrelated plugin tests can
 // also read STANDALONE. This guard additionally serializes these fixtures and
 // restores the global on normal return AND panic, without production changes.
@@ -194,7 +197,7 @@ impl Fixture {
         // Separate unlocked API calls: never re-enter Context inside data/memory locks.
         let focused = self.ctx.memory(|memory| memory.focused())?;
         let response = self.ctx.read_response(focused)?;
-        if !response.has_focus() || !response.sense.senses_drag() || response.sense.senses_click() { return None; }
+        if !response.has_focus() || !response.sense.senses_drag() { return None; }
         let is_actual_slider = PARAMS.iter().filter(|p| p.tab == 0 && p.kind != piano_engine::params::Kind::Switch)
             .any(|p| self.trace("control", p.name).is_some_and(|(rect, clip, enabled)| {
                 enabled && rect == response.rect && rect.intersect(clip).intersect(self.screen()).height() > 8.0
@@ -237,8 +240,8 @@ fn check_room_editor_wheel() {
     let mut overflow_cases = 0;
     for size in [vec2(1180.0, 800.0), vec2(1280.0, 860.0), vec2(1600.0, 1000.0)] {
         for unit in [MouseWheelUnit::Point, MouseWheelUnit::Line] {
-            for target in ["slider", "checkbox", "reset", "blank"] {
-                let mut f = Fixture::new(size); f.settle();
+            for target in ["slider", "checkbox", "blank"] {
+                let mut f = Fixture::new(size); f.state.tab=0; f.settle();
                 let (viewport, content, before) = f.sidebar();
                 let overflows = content.y > viewport.height() + 1.0;
                 if overflows { overflow_cases += 1; }
@@ -254,12 +257,6 @@ fn check_room_editor_wheel() {
                 let point = match target {
                     "slider" => f.visible_control(piano_engine::params::Kind::Slider),
                     "checkbox" => f.visible_control(piano_engine::params::Kind::Switch),
-                    "reset" => PARAMS.iter().filter(|p| p.tab == 0).find_map(|p| {
-                        let (rect, clip, enabled) = f.trace("reset", p.name)?;
-                        let visible = rect.intersect(clip).intersect(viewport).intersect(f.screen());
-                        assert!(!enabled, "factory-value reset should be disabled");
-                        (visible.width() > 8.0 && visible.height() > 8.0).then(|| visible.center())
-                    }).expect("visible actual reset button"),
                     _ => PARAMS.iter().filter(|p| p.tab == 0).find_map(|p| {
                         let (rect, clip, _) = f.trace("control", p.name)?;
                         let point = pos2(viewport.center().x, rect.bottom() + 2.0);
@@ -289,18 +286,7 @@ fn actual_room_last_control_is_reachable_and_factory_resets_are_disabled() {
 }
 fn check_room_last_control_and_factory_resets() {
     for size in [vec2(1180.0, 800.0), vec2(1280.0, 860.0), vec2(1600.0, 1000.0)] {
-        let mut f = Fixture::new(size); f.settle();
-        let point = PARAMS.iter().filter(|p| p.tab == 0).find_map(|p| {
-            let (rect, clip, enabled) = f.trace("reset", p.name)?;
-            assert!(!enabled);
-            let visible = rect.intersect(clip).intersect(f.sidebar().0).intersect(f.screen());
-            (visible.width() > 8.0 && visible.height() > 8.0).then(|| visible.center())
-        }).expect("visible factory reset");
-        for pressed in [true, false] {
-            f.frame(vec![Event::PointerMoved(point), Event::PointerButton { pos: point,
-                button: PointerButton::Primary, pressed, modifiers: Modifiers::default() }]);
-        }
-        f.host.assert_no_edits(); // Clicking an actual disabled reset emits no gesture.
+        let mut f = Fixture::new(size); f.state.tab=0; f.settle();
         for _ in 0..12 {
             let (viewport, _, _) = f.sidebar();
             f.wheel(viewport.center(), MouseWheelUnit::Point, 1200.0);
@@ -313,11 +299,21 @@ fn check_room_last_control_and_factory_resets() {
         let (rect, clip, _) = f.trace("control", last.name).expect("actual final Room slider response");
         assert!(rect.intersect(clip).intersect(viewport).intersect(f.screen()).height() > 8.0, "last Room control unreachable: {}", last.name);
         for p in PARAMS.iter().filter(|p| p.tab == 0) {
-            let (_, _, enabled) = f.trace("reset", p.name).expect("actual Room reset response");
-            assert!(!enabled, "{} default reset unexpectedly enabled", p.name);
+            assert!(f.trace("reset",p.name).is_none(),"unexpected separate reset widget: {}",p.name);
         }
         f.host.assert_no_edits();
     }
+}
+
+#[test]
+fn double_click_on_knob_sends_factory_value_to_host() {
+    let mut f=Fixture::new(vec2(1280.,860.)); f.state.tab=0; f.settle();
+    let name="Room length";let i=PARAMS.iter().position(|p|p.name==name).unwrap();
+    let (rect,clip,_)=f.trace("control",name).unwrap(); let point=rect.center();assert!(clip.contains(point));
+    f.click_at(point);f.click_at(point);
+    let Setting::Number(param)=&f.state.params.settings[i] else {panic!("expected knob")};
+    let events=f.host.intents.lock().unwrap();
+    assert!(events.windows(3).any(|seq|matches!(seq,[Intent::Begin(a),Intent::Set(b,x),Intent::End(c)] if *a==param.as_ptr() && a==b && b==c && (*x-param.default_normalized_value()).abs()<1e-6)));
 }
 
 fn key_event(key: Key, pressed: bool) -> Event {
@@ -435,7 +431,7 @@ fn actual_button_only_pedal_commands_survive_unowned_keyups_and_cleanup() {
 #[test]
 fn actual_slider_focus_does_not_indefinitely_disable_musical_typing() {
     both_editor_modes(|| {
-        let mut f = Fixture::new(vec2(1280.0, 860.0)); f.settle();
+        let mut f = Fixture::new(vec2(1280.0, 860.0)); f.state.tab=0; f.settle();
         f.click_editor_widget("editor:save-open"); f.click_editor_widget("editor:setup-name");
         f.click_editor_widget("editor:setup-cancel"); assert!(!f.state.saving);
         let point = f.visible_control(piano_engine::params::Kind::Slider);
@@ -496,6 +492,32 @@ fn actual_editor_keyboard_rect_is_category_invariant() {
             f.host.assert_no_edits();
         }
     });
+}
+
+#[test]
+fn actual_footer_pedals_keep_piano_order_and_fixed_width_below_keys() {
+    let _mode = EditorModeGuard::new(true);
+    for size in [vec2(1280.0, 860.0), vec2(800.0, 600.0)] {
+        let mut session = frame_tests::Session::new(size, 1.0, Arc::new(Vec::new()), GrandOptions::default());
+        let mut reference = None;
+        for position in [0.0, 1.0] {
+            session.plugin.input(Input::Sustain(position, FROM_UI));
+            session.plugin.input(Input::Soft(position > 0.0, FROM_UI));
+            session.advance(0.3, false);
+            let f = &session.fixture;
+            assert!((f.state.snap.sustain_pos - position).abs() < 0.02);
+            assert!((f.state.snap.soft_pos - position).abs() < 0.02);
+            let rect = |name| f.ctx.data(|data| data.get_temp::<Rect>(Id::new(name))).unwrap();
+            let keyboard = rect("editor:keyboard");
+            let pedals = [rect("editor:pedal-soft"), rect("editor:pedal-sostenuto"), rect("editor:pedal-sustain")];
+            assert!(pedals.windows(2).all(|p| p[0].right() < p[1].left()));
+            assert!(pedals.iter().all(|p| p.width() == 124.0 && p.top() > keyboard.bottom() && f.screen().contains_rect(*p)));
+            assert!(((pedals[0].left() + pedals[2].right()) * 0.5 - keyboard.center().x).abs() < 0.01);
+            if let Some(previous) = reference { assert_eq!(pedals, previous); }
+            reference = Some(pedals);
+            f.host.assert_no_edits();
+        }
+    }
 }
 
 #[test]

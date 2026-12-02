@@ -22,6 +22,91 @@ fn real_trace(p:&crate::PhysicalPiano)->(u64,ActionTrace) {
     built.piano.fill_snapshot(&mut display.snap,-1);
     (display.generation,display.snap.action)
 }
+#[test]
+fn damper_and_flex_use_the_same_retained_clock_as_the_key_and_hammer() {
+    let mut p=real_plugin(48000.);p.input(crate::shared::Input::NoteOn{midi:60,velocity:70,from:crate::shared::FROM_UI});
+    render_real(&mut p,2048);
+    p.input(crate::shared::Input::Sustain(1.,crate::shared::FROM_UI));render_real(&mut p,1024);
+    let (_,trace)=real_trace(&p);
+    let mut seen=0;
+    for r in trace.poses(){
+        let meta=trace.stroke(r.stroke_sequence).unwrap();
+        if let Some(pose)=ActionIllustration::measured(meta,&r.pose){
+            assert_eq!(pose.damper.to_bits(),r.pose.damper_lift.to_bits());
+            assert_eq!(pose.key_m.to_bits(),r.pose.ky_m.to_bits());
+            let expected=if r.pose.shank_observed(){r.pose.eta_m-r.pose.xi_m}else{0.};
+            assert_eq!(pose.flex_m.to_bits(),expected.to_bits()); seen+=1;
+        }
+    }
+    assert!(seen>10);
+    assert!(trace.poses().any(|r|r.pose.damper_lift>0.5));
+}
+#[test]
+fn foreground_damper_follows_real_pedal_without_a_focused_note() {
+    let mut p=real_plugin(48000.0);
+    p.input(crate::shared::Input::Sustain(1.0,crate::shared::FROM_UI));
+    render_real(&mut p,8192);
+    let piano=&p.built.as_ref().unwrap().piano;
+    let mut snap=piano.new_snapshot();
+    piano.fill_snapshot(&mut snap,-1);
+    assert_eq!(snap.focus_midi,-1);
+    assert!(snap.key_damper_lift[60-21]>0.9,"real pedal has lifted idle C4 damper");
+    assert_eq!(damper_lift_for_key(&snap,60),snap.key_damper_lift[60-21]);
+    piano.fill_snapshot(&mut snap,60);
+    assert_eq!(damper_lift_for_key(&snap,60),snap.damper_lift);
+    piano.fill_snapshot(&mut snap,100); // an undamped focus cannot hide the retained C4 damper
+    assert_eq!(damper_lift_for_key(&snap,60),snap.key_damper_lift[60-21]);
+}
+
+
+#[test]
+fn linkage_is_rigid_through_a_real_stroke_and_meets_the_rest_knuckle() {
+    let mut p=real_plugin(48000.0);
+    let design=piano_engine::make_grand(&p.params.options());
+    let rest_drop=(design.action.rest_distance*2080.0) as f32;
+    let let_off=(design.action.key_at_let_off/design.action.key_travel) as f32;
+    let rest_jack=jack_points(0.0,rest_drop,let_off);
+    let rest_rep=repetition_points(0.0,rest_drop);
+    assert!((rest_jack[2]-rotate_around_pivot(KNUCKLE_CONTACT,pivot_angle_for_drop(rest_drop))).length()<1e-3);
+    assert!((rest_rep[1]-rotate_around_pivot(pos2(581.0,216.8),pivot_angle_for_drop(rest_drop))).length()<1e-3);
+    let lengths=[(rest_jack[1]-rest_jack[0]).length(),(rest_jack[2]-rest_jack[1]).length(),(rest_rep[1]-rest_rep[0]).length()];
+    let mut phases=Vec::new();let mut contact=false;
+    let mut snap=p.built.as_ref().unwrap().piano.new_snapshot();
+    p.input(crate::shared::Input::NoteOn {midi:60,velocity:80,from:crate::shared::FROM_UI});
+    for release in [false,true] {
+        if release {p.input(crate::shared::Input::NoteOff {midi:60,from:crate::shared::FROM_UI,release:1.0});}
+        for _ in 0..750 { // at most two real seconds per held/released phase
+            render_real(&mut p,128);
+            p.built.as_ref().unwrap().piano.fill_snapshot(&mut snap,60);
+            for pose in snap.action.poses() {if !phases.contains(&pose.pose.phase) {
+                phases.push(pose.pose.phase);
+                eprintln!("ACTION_STROKE phase={:?} step={} seconds={:.6}",pose.pose.phase,pose.pose.pose_step,pose.pose.pose_step as f64*snap.action.internal_dt_s);
+            }}
+            contact|=snap.action.contacts().next().is_some();
+            let jack=jack_points(snap.key_depression,rest_drop,let_off);let rep=repetition_points(snap.key_depression,rest_drop);
+            for (actual,expected) in [(jack[1]-jack[0]).length(),(jack[2]-jack[1]).length(),(rep[1]-rep[0]).length()].iter().zip(lengths) {
+                assert!((*actual-expected).abs()<1e-3,"unsimulated linkage may rotate, never telescope");
+            }
+            let heel=|x|wippen_point(pos2(x,CAP.y),snap.key_depression);
+            let contact_error=|a:Pos2,b:Pos2,c:Pos2| {
+                let v=b-a; let u=(c-a).dot(v)/v.length_sq();
+                assert!((0.0..=1.0).contains(&u),"contact stays on finite shoe");
+                (a+u*v-c).length()
+            };
+            assert!(contact_error(heel(CAP.x-10.),heel(CAP.x+10.),key_point(CAP,snap.key_depression))<0.001);
+            let guide=damper_guide(snap.damper_lift);
+            assert!(contact_error(damper_lever(pos2(300.,256.),snap.damper_lift),damper_lever(pos2(333.,256.),snap.damper_lift),guide[1])<0.001);
+            assert!(((guide[1]-guide[0]).length()-171.0).abs()<1e-3,"guide is one rigid translating wire");
+            assert_eq!(damper_lever(DAMPER_PIVOT,snap.damper_lift),DAMPER_PIVOT,"mounted damper pin remains fixed");
+            if phases.contains(&if release {ActionPhase::Rest} else {ActionPhase::Checked}) {break;}
+        }
+    }
+    assert!(contact,"actual engine strike contact was observed");
+    for phase in [ActionPhase::Flight,ActionPhase::Returning,ActionPhase::Checked,ActionPhase::Rest] {
+        assert!(phases.contains(&phase),"real measured stroke phase missing: {phase:?}; observed {phases:?}");
+    }
+}
+
 fn short_tap(p:&mut crate::PhysicalPiano,midi:i32) {
     p.input(crate::shared::Input::NoteOn {midi,velocity:80,from:crate::shared::FROM_UI});
     p.input(crate::shared::Input::NoteOff {midi,from:crate::shared::FROM_UI,release:1.0});
@@ -127,8 +212,8 @@ fn real_consumer_clock_brackets_references_freeze_and_short_contact_are_consiste
         assert_eq!(cue.pose_step,cue.solve_step+1);
         let episode_pose=trace.contacts().flat_map(|contact|[&contact.entry_pose,&contact.peak_pose])
             .find(|pose|pose.pose_step==cue.pose_step).unwrap();
-        assert!(episode_pose.force_n[cue.wire]>0.0);
-        assert_eq!(cue.pose.string_m[cue.wire].to_bits(),episode_pose.string_along_m[cue.wire].to_bits());
+        assert!(episode_pose.force_n[cue._wire]>0.0);
+        assert_eq!(cue.pose.string_m[cue._wire].to_bits(),episode_pose.string_along_m[cue._wire].to_bits());
         let before_cursor:Vec<_>=trace.poses().filter(|record|record.pose.pose_step as f64*trace.internal_dt_s<=later_cursor).collect();
         assert!(before_cursor.len()>8 && cue.pose_step<before_cursor[before_cursor.len()-8].pose.pose_step,
             "actual short-contact event must be older than the latest8 routine samples");

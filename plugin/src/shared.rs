@@ -15,6 +15,15 @@ pub const FROM_DEMO: u8 = 4;
 pub const FROM_MOUSE: u8 = 8;
 
 /// What the editor (or the standalone's MIDI listener) asks the audio thread to do.
+/// A release whose speed nobody measured: most MIDI files, most keyboards, the mouse and
+/// the computer keyboard. The engine then judges the lift from how the note was played.
+pub const RELEASE_UNMEASURED: f64 = 0.0;
+/// MIDI release velocity to key-return speed, 1 = ordinary. Both 0 (a note-on at velocity
+/// zero) and 64 (the fixed value sent by keyboards without a release sensor) carry nothing.
+pub fn release_from_midi(value: u8) -> f64 {
+    if value == 0 || value == 64 { RELEASE_UNMEASURED } else { value as f64 / 64.0 }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Input {
     NoteOn {
@@ -25,6 +34,7 @@ pub enum Input {
     NoteOff {
         midi: i32,
         from: u8,
+        /// Key-return speed, 1 = ordinary, or `RELEASE_UNMEASURED`.
         release: f64,
     },
     /// 0..1, continuous.
@@ -32,6 +42,13 @@ pub enum Input {
     Soft(bool, u8),
     Sostenuto(bool, u8),
     PlayDemo(usize),
+    /// One immutable prepared collection; selecting while paused never emits notes.
+    PlayQueue { queue: usize, offset: usize, seconds: f64, paused: bool },
+    PauseDemo(usize,bool),
+    DemoPedals(bool),
+    DemoSpeed(u8), // Percentage of score time per rendered frame (50..=150).
+    DemoHands(u8),
+    SeekDemo(usize,f64),
     StopDemo,
 }
 
@@ -76,6 +93,17 @@ pub struct BoardView {
     pub spacing: Vec2,
     pub strings: usize,
     pub reverb_time: f64,
+    /// The ribs as the engine built them: the two ends of each stretch of rib, piano
+    /// coordinates, and its full height, metres. Each rib has its own height.
+    pub ribs: Vec<(Vec2, Vec2, f64)>,
+    pub rib_width: f64,
+    // Geometry of the accepted build, not an edit awaiting rebuild.
+    pub grain_angle: f64,
+    pub thickness: f64,
+    pub crown_radius: f64,
+    pub bridge_width: f64,
+    pub bridge_height: f64,
+    pub rim_clamp: f64,
 }
 
 /// A display snapshot labelled with the instrument it came from.
@@ -86,6 +114,10 @@ pub struct Display {
 }
 
 pub struct Shared {
+    pub(crate) downloads: crate::repo_library::Downloads,
+    pub(crate) collections: crate::repo_library::Collections,
+    pub demo_queue: AtomicI32,
+    pub transport_revision: AtomicU64,
     pub inputs: ArrayQueue<Input>,
     /// Per MIDI note, the sources holding it down.
     pub held: [AtomicU8; 128],
@@ -110,12 +142,28 @@ pub struct Shared {
     pub sample_rate: AtomicF32,
     pub output_peak: AtomicF32,
     pub demo_playing: AtomicI32,
+    pub demo_paused: AtomicBool,
+    /// Honor recorded pedal messages, independently of physical and on-screen inputs.
+    pub demo_pedals: AtomicBool,
+    pub demo_speed: AtomicU8,
+    pub demo_hands: AtomicU8,
+    pub demo_key_hand: [AtomicU8;88],
     pub demo_seconds: AtomicF32,
+    /// Whether anyone can see the editor. Hidden, minimised or fully covered, it is neither
+    /// drawn nor sent readings; the sound carries on.
+    pub visible: AtomicBool,
 }
 
 impl Shared {
+    pub(crate) fn track<'a>(&'a self,local:&'a [crate::demo::Demo],i:usize)->Option<&'a crate::demo::Demo>{
+        if i<local.len() {local.get(i)} else {self.downloads.get(i-local.len())}
+    }
     pub fn new() -> Arc<Shared> {
         Arc::new(Shared {
+            downloads:crate::repo_library::Downloads::new(),
+            collections:crate::repo_library::Collections::new(),
+            demo_queue:AtomicI32::new(-1),
+            transport_revision:AtomicU64::new(0),
             inputs: ArrayQueue::new(1024),
             held: std::array::from_fn(|_| AtomicU8::new(0)),
             velocity: std::array::from_fn(|_| AtomicU8::new(80)),
@@ -139,12 +187,21 @@ impl Shared {
             sample_rate: AtomicF32::new(48000.0),
             output_peak: AtomicF32::new(0.0),
             demo_playing: AtomicI32::new(-1),
+            demo_paused: AtomicBool::new(false),
+            demo_pedals: AtomicBool::new(true),
+            demo_speed:AtomicU8::new(100),
+            demo_hands:AtomicU8::new(3),
+            demo_key_hand:std::array::from_fn(|_|AtomicU8::new(0)),
             demo_seconds: AtomicF32::new(0.0),
+            visible: AtomicBool::new(true),
         })
     }
 
     /// Queues an input; a full queue drops it rather than block.
     pub fn send(&self, input: Input) {
+        if matches!(input,Input::PlayDemo(_) | Input::PlayQueue{..} | Input::PauseDemo(..) | Input::SeekDemo(..) | Input::StopDemo) {
+            self.transport_revision.fetch_add(1,Ordering::Release);
+        }
         if self.inputs.push(input).is_err() {
             self.panic.store(true, Ordering::Release);
         }

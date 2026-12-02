@@ -20,14 +20,12 @@ pub(crate) fn grid_scale(index: i32) -> Option<f64> {
 }
 
 impl Setup {
-    /// Accept current-length setups and older setups (padding missing trailing defaults),
-    /// while rejecting corrupt/out-of-range values.
+    /// The table of quantities only ever grows at its end, so a setup saved before a quantity
+    /// existed is shorter and takes the reference value for it. Corrupt or out-of-range
+    /// values are rejected.
     pub fn options(&self) -> Result<GrandOptions, String> {
         let len = self.values.len();
-        let valid_len = len == PARAMS.len()
-            || len == PARAMS.len().saturating_sub(3)
-            || len == PARAMS.len().saturating_sub(5);
-        if !valid_len
+        if len == 0 || len > PARAMS.len()
             || !(0..=3).contains(&self.grid)
             || !self.volume.is_finite()
             || !(0.0..=3.0).contains(&self.volume)

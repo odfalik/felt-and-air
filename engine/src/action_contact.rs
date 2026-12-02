@@ -21,6 +21,12 @@
 pub(crate) const RAIL_REFERENCE: f64 = 0.00025;
 /// Assumed compression where the existing 3 N s/m hammer-stop coefficient is retained.
 pub(crate) const STOP_REFERENCE: f64 = 0.00020;
+/// Assumed compression where the back-rail cloth's coefficient is retained. The cloth a
+/// released key settles on is thicker and softer than the front-rail punching.
+pub(crate) const CLOTH_REFERENCE: f64 = 0.00060;
+/// Assumed compression where the hammer-rest coefficient is retained. A released hammer
+/// lands on the sprung repetition lever, far more compliant than the backcheck.
+pub(crate) const CUSHION_REFERENCE: f64 = 0.00100;
 
 /// Positive compression, approach speed, K [N/m^p], exponent, C [N s/m], reference [m].
 /// Physical domain: finite values, K>=0, C>=0, p>0, reference>0.

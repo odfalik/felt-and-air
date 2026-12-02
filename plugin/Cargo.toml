@@ -24,6 +24,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 crossbeam = "0.8"
 midir = { version = "0.9.1", optional = true }
+sha2 = "=0.10.9"
 
 [features]
 # VST3 goes through the vst3-sys bindings, which are GPLv3: a binary built with this

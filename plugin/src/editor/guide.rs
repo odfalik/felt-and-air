@@ -9,8 +9,8 @@ pub(super) fn category_help(tab: usize) -> &'static str {
     match tab {
         0 => "Room shape, walls, ceiling, lid opening, and interactive piano/listener placement.",
         1 => "Live hammer, shank, damper, and unison-wire cutaway driven by the running simulation.",
-        2 => "Individual unison wires in separate lanes with live motion, strike position, and damper.",
-        _ => "Live soundboard displacement overlaid with spruce ribs, rim clamping, and active bridge pins.",
+        2 => "The strings of one key, their shared damper, and where the hammer strikes.",
+        _ => "The spruce lights gently where it vibrates, with a cutaway of the ribs and shallow crown.",
     }
 }
 
@@ -20,7 +20,7 @@ pub(super) fn copy(name: &str) -> (&str, &str) {
         "Room length" => ("Room length", "Length along the keyboard axis; changes reflection timing and room volume."),
         "Room width" => ("Room width", "Depth along the strings; shapes side-wall reflections and room resonance."),
         "Room height" => ("Ceiling height", "Average height of the ceiling above the floor."),
-        "Room shape" => ("Room shape", "Floor-plan geometry used for real 1st- and 2nd-order planar reflections."),
+        "Room shape" => ("Room shape", "The floor plan. The named plans set wall splay and wall skew; nothing is hidden behind them."),
         "Ceiling slope" => ("Ceiling slope", "Tilts the ceiling along the room length to break vertical flutter echoes."),
         "Wall splay" => ("Wall splay", "Tapers side walls wider or narrower toward the listener (or drag floor-plan corners)."),
         "Wall skew" => ("Wall skew", "Angles opposing walls to suppress parallel flutter echoes (or drag floor-plan corners)."),
@@ -49,8 +49,8 @@ pub(super) fn copy(name: &str) -> (&str, &str) {
         "Loss factor" => ("Wood damping", "Internal damping of the spruce soundboard."),
         "Rib height" => ("Rib height", "Height of the spruce stiffening ribs glued beneath the soundboard."),
         "Rib spacing" => ("Distance between ribs", "Center-to-center spacing of the ribs running across the spruce grain."),
-        "Crown radius" => ("Soundboard crown", "Dome curvature of the board; smaller radius means a stiffer, more domed plate."),
-        "Rim grip" => ("Soundboard rim clamping", "How rigidly the outer wooden rim clamps the soundboard perimeter: 0 lets the edge flex, 1 locks it stiffly."),
+        "Crown radius" => ("Crown radius", "The shallow curve of the spruce; a smaller radius makes the board more domed and stiffer."),
+        "Rim grip" => ("Rim grip", "How firmly the wooden rim holds the board's edge: low lets it tilt; high holds it firmly."),
         "Bridge height" => ("Bridge height", "Height of the hardwood bridges coupling string motion into the soundboard."),
         "Room (walls, floor, ceiling, reverberation)" => ("Room acoustics", "Enables walls, floor, ceiling reflections and late room reverberation. The lid is independent."),
         "Stretch tuning (octaves tuned by matching overtones)" => ("Stretch-tuned octaves", "Matches upper overtones across octaves like a concert tuner."),
@@ -59,6 +59,8 @@ pub(super) fn copy(name: &str) -> (&str, &str) {
         "Damped strings keep ringing faintly (costs as much as holding the pedal)" => ("Keep damped strings active", "Simulates faint sympathetic response even under resting dampers (higher CPU)."),
         "Sideways string motion (of struck strings)" => ("Sideways string motion", "Simulates horizontal string polarization alongside vertical motion."),
         "Air loading (the air's mass and drag on the board)" => ("Air loading on soundboard", "Surrounding air mass and radiation drag acting back on the wooden panel."),
+        "Hand-built variation" => ("Hand-built variation", "How unevenly this piano was made and has worn: each hammer, key, wire and rib a little different. Zero is a machine-perfect instrument."),
+        "Piano number" => ("Piano number", "Which individual piano of this design. Another number is another instrument with its own small quirks."),
         "Piano position, along the keyboard" => ("Piano left / right", "Horizontal piano placement on the room floor plan."),
         "Piano position, along the strings" => ("Piano front / back", "Depth placement of the piano on the room floor plan."),
         "Listener position, along the keyboard" => ("Listener left / right", "Horizontal listener placement on the room floor plan."),
@@ -71,7 +73,7 @@ pub(super) fn value(p: &piano_engine::params::Param, v: f64) -> String {
     if p.kind == piano_engine::params::Kind::Switch {
         if v >= 0.5 { "On".into() } else { "Off".into() }
     } else if p.name == "Room shape" {
-        RoomShape::from_value(v).name().into()
+        piano_engine::design::room_plan_name(RoomShape::from_value(v), 0.0, 0.0).into()
     } else if p.name == "Ceiling slope" {
         let deg = v.round() as i32;
         if deg == 0 { "0° (flat)".into() } else { format!("{deg:+}°") }
@@ -82,6 +84,10 @@ pub(super) fn value(p: &piano_engine::params::Param, v: f64) -> String {
         format!("{:.0}%", v * 100.0)
     } else if p.name == "Rim grip" {
         format!("{:.0}%", v * 100.0)
+    } else if p.name == "Crown radius" {
+        format!("{v:.0} m radius")
+    } else if p.name == "Piano number" {
+        format!("№ {v:.0}")
     } else if p.format.starts_with("x ") {
         format!("{v:.2}×")
     } else {

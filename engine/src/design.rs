@@ -92,6 +92,9 @@ pub struct BoardDesign {
     pub rib_e: f64,
     pub rib_rho: f64,
     pub ribs: bool,
+    /// Each rib's own height, as a share of `rib_height` either way, and whose piano it is.
+    pub rib_scatter: f64,
+    pub serial: f64,
     /// Bridges are beams glued along polylines (piano coordinates).
     pub bridges: Vec<Vec<Vec2>>,
     pub bridge_width: f64,
@@ -121,6 +124,8 @@ impl Default for BoardDesign {
             rib_e: 11.0e9,
             rib_rho: 420.0,
             ribs: true,
+            rib_scatter: 0.0,
+            serial: 1.0,
             bridges: Vec::new(),
             bridge_width: 0.032,
             bridge_height: 0.034,
@@ -143,40 +148,33 @@ pub struct Listener {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(i32)]
 pub enum RoomShape {
+    /// Four walls. Wall splay and wall skew angle them; at zero the plan is a rectangle.
     #[default]
     Rectangular = 0,
-    /// Symmetric fan-shaped concert hall widening from stage toward listener.
-    FanHall = 1,
-    /// Acoustic studio with splayed non-parallel walls to break flutter echoes.
-    AngledStudio = 2,
     /// Living / recital space with an L-shaped alcove.
-    LAlcove = 3,
+    LAlcove = 1,
+}
+
+/// Familiar floor plans by name: the shape plus the wall splay and wall skew that make
+/// them. They are starting points for the same three quantities, never hidden geometry.
+pub const ROOM_PLANS: [(&str, RoomShape, f64, f64); 4] = [
+    ("Rectangular", RoomShape::Rectangular, 0.0, 0.0),
+    ("Fan hall", RoomShape::Rectangular, 0.24, 0.0),
+    ("Angled studio", RoomShape::Rectangular, -0.08, 0.20),
+    ("L-shaped alcove", RoomShape::LAlcove, 0.0, 0.0),
+];
+
+/// The name of the floor plan these quantities make.
+pub fn room_plan_name(shape: RoomShape, splay: f64, skew: f64) -> &'static str {
+    ROOM_PLANS
+        .iter()
+        .find(|p| p.1 == shape && (p.2 - splay).abs() < 0.005 && (p.3 - skew).abs() < 0.005)
+        .map_or(if shape == RoomShape::LAlcove { "L-shaped alcove, angled" } else { "Four walls, angled" }, |p| p.0)
 }
 
 impl RoomShape {
-    pub const ALL: [RoomShape; 4] = [
-        RoomShape::Rectangular,
-        RoomShape::FanHall,
-        RoomShape::AngledStudio,
-        RoomShape::LAlcove,
-    ];
-
     pub fn from_value(v: f64) -> Self {
-        match v.round() as i32 {
-            1 => RoomShape::FanHall,
-            2 => RoomShape::AngledStudio,
-            3 => RoomShape::LAlcove,
-            _ => RoomShape::Rectangular,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            RoomShape::Rectangular => "Rectangular",
-            RoomShape::FanHall => "Concert Hall (Fan)",
-            RoomShape::AngledStudio => "Angled Studio",
-            RoomShape::LAlcove => "L-Shaped Alcove",
-        }
+        if v >= 0.5 { RoomShape::LAlcove } else { RoomShape::Rectangular }
     }
 
     /// Counter-clockwise 2D floor polygon in room metres inside [0, lx] x [0, ly].
@@ -184,18 +182,6 @@ impl RoomShape {
         let pt = |x, y| Vec2 { x, y };
         match self {
             RoomShape::Rectangular => vec![pt(0.0, 0.0), pt(lx, 0.0), pt(lx, ly), pt(0.0, ly)],
-            RoomShape::FanHall => vec![
-                pt(0.0, 0.12 * ly),
-                pt(lx, 0.0),
-                pt(lx, ly),
-                pt(0.0, 0.88 * ly),
-            ],
-            RoomShape::AngledStudio => vec![
-                pt(0.0, 0.0),
-                pt(lx, 0.07 * ly),
-                pt(0.93 * lx, ly),
-                pt(0.05 * lx, 0.94 * ly),
-            ],
             RoomShape::LAlcove => vec![
                 pt(0.0, 0.0),
                 pt(lx, 0.0),
@@ -255,6 +241,11 @@ impl RoomDesign {
         let slope = self.ceiling_slope_deg.clamp(-15.0, 15.0).to_radians().tan();
         let max_slope = ((self.lz - 1.6).max(0.0)) / (0.5 * self.lx.max(0.1));
         slope.clamp(-max_slope, max_slope)
+    }
+
+    /// The name of this room's floor plan.
+    pub fn plan_name(&self) -> &'static str {
+        room_plan_name(self.shape, self.wall_splay, self.wall_skew)
     }
 
     pub fn floor_polygon(&self) -> Vec<Vec2> {
@@ -406,10 +397,26 @@ pub struct ActionDesign {
     pub stop_k: f64,
     pub stop_p: f64,
     pub stop_c: f64,
+    /// Back-rail cloth the released key settles on (shares `felt_p`).
+    pub cloth_k: f64,
+    pub cloth_c: f64,
+    /// Sprung repetition lever the released hammer lands on (shares `stop_p`).
+    pub cushion_k: f64,
+    pub cushion_c: f64,
+    /// The finger rides the key up: a released key rises no faster than this, m/s per unit
+    /// release speed. Only a quick lift leaves the key to return freely.
+    pub finger_ride: f64,
     /// Share of these stop forces that reaches the soundboard.
     pub case_share: f64,
     /// Felt hardness under the shifted (una corda) hammer, x normal.
     pub soft_pedal_hardness: f64,
+    /// How far the fully shifted hammer leaves the first string of a trichord: 1 clears it.
+    /// On a modern grand the string usually still grazes the hammer's soft shoulder.
+    pub soft_pedal_miss: f64,
+    /// How far that shoulder sits back from the hammer's crown at a full miss, m.
+    pub soft_pedal_setback: f64,
+    /// Largest turn of the blow away from its normal direction off the grooves, rad. ASSUMED.
+    pub soft_pedal_tilt: f64,
 }
 
 impl Default for ActionDesign {
@@ -431,8 +438,16 @@ impl Default for ActionDesign {
             stop_k: 6.3e4,
             stop_p: 1.5,
             stop_c: 3.0,
+            cloth_k: 1.5e5,
+            cloth_c: 30.0,
+            cushion_k: 2.5e4,
+            cushion_c: 5.0,
+            finger_ride: 0.19,
             case_share: 0.15,
-            soft_pedal_hardness: 0.6,
+            soft_pedal_hardness: 0.5,
+            soft_pedal_miss: 0.85,
+            soft_pedal_setback: 0.0008,
+            soft_pedal_tilt: 0.24,
         }
     }
 }
@@ -461,6 +476,9 @@ pub struct PianoDesign {
     pub mechanism_noise: f64,
     pub action: ActionDesign,
     pub damper_strength: f64,
+    /// Scatter of each key's regulation, x the reference, and whose piano it is.
+    pub irregularity: f64,
+    pub serial: f64,
     pub notes: Vec<NoteDesign>,
     pub ears: [Listener; 2],
     pub room: RoomDesign,
@@ -535,7 +553,7 @@ pub struct GrandOptions {
     pub ear_spacing_m: f64,
     /// 0 closes the lid.
     pub lid_angle_deg: f64,
-    /// Room floor-plan shape: 0 rectangular, 1 fan hall, 2 angled studio, 3 L-alcove.
+    /// Room floor plan: 0 four walls (angled by wall splay and skew), 1 L-shaped alcove.
     pub room_shape: f64,
     /// Ceiling tilt along room length, degrees (-15..15).
     pub ceiling_slope_deg: f64,
@@ -543,6 +561,11 @@ pub struct GrandOptions {
     pub wall_splay: f64,
     /// Wall shear (-0.25..0.25) for angling opposing walls.
     pub wall_skew: f64,
+    /// How unevenly this piano's parts were made and have worn, x the reference: felt, strike
+    /// points, regulation, tuning, ribs. 0 is a machine-perfect instrument.
+    pub irregularity: f64,
+    /// Which individual piano of this design. Another number is another instrument.
+    pub serial: f64,
     /// Woodworth spherical head-shadow low-pass cue on contralateral ear (headphones).
     pub binaural_head: bool,
 
@@ -605,6 +628,8 @@ impl Default for GrandOptions {
             ceiling_slope_deg: 0.0,
             wall_splay: 0.0,
             wall_skew: 0.0,
+            irregularity: 1.0,
+            serial: 1.0,
             binaural_head: false,
             stretch_tuning: true,
             longitudinal: true,
@@ -685,8 +710,24 @@ fn unison_cents(key: i32, count: usize, center_hz: f64, amount: f64) -> [f64; 3]
     }
 }
 
+/// The maker's hand and the years since: a fixed scatter in -1..1 for one part (`what`) of
+/// one key or rib (`index`) of one individual piano (`serial`). A hash, so the same piano is
+/// the same piano every time it is built.
+pub fn hand(serial: f64, what: u32, index: i32) -> f64 {
+    let mut x = (index as u32).wrapping_mul(0x9E37_79B9) ^ what.wrapping_mul(0x85EB_CA6B) ^ (serial.round() as u32).wrapping_mul(0xC2B2_AE35);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    x as f64 / 2_147_483_647.5 - 1.0
+}
+
 /// A generic 2 m class grand. Not a model of any specific instrument.
 pub fn make_grand(o: &GrandOptions) -> PianoDesign {
+    // No two hammers, strings or ribs of a real piano are alike. These are plausible shop
+    // and wear tolerances, ASSUMED rather than measured from an instrument.
+    let uneven = |what: u32, index: i32, tolerance: f64| o.irregularity * tolerance * hand(o.serial, what, index);
     let mut board = BoardDesign {
         outline: [(0.0, 0.0), (1.40, 0.0), (1.40, 0.42), (1.33, 0.62), (1.20, 0.82), (1.02, 1.02), (0.82, 1.22), (0.62, 1.38), (0.45, 1.50), (0.0, 1.50)]
             .iter()
@@ -700,6 +741,8 @@ pub fn make_grand(o: &GrandOptions) -> PianoDesign {
         crown_radius: o.crown_radius_m,
         rim_clamp: o.rim_clamp,
         bridge_height: o.bridge_height_mm * 1e-3,
+        rib_scatter: 0.04 * o.irregularity,
+        serial: o.serial,
         ..BoardDesign::default()
     };
     let room = RoomDesign {
@@ -802,7 +845,8 @@ pub fn make_grand(o: &GrandOptions) -> PianoDesign {
 
     let mut notes = Vec::new();
     for key in o.first_key.max(1)..=o.last_key.min(88) {
-        let f0 = tuned[key as usize];
+        // A fresh tuning still leaves each note a fraction of a cent off.
+        let f0 = tuned[key as usize] * 2.0f64.powf(uneven(11, key, 0.35) / 1200.0);
         let count = if key <= 10 { 1 } else if key <= 26 { 2 } else { 3 };
         let mut s = wire(key);
         s.tension *= (f0 / equal(key)).powi(2); // the tension that gives the tuned pitch
@@ -811,8 +855,9 @@ pub fn make_grand(o: &GrandOptions) -> PianoDesign {
         // Their constant term (0.5 /s) was fitted with a rigid bridge, so it contains the energy
         // the soundboard takes. Here the board takes that energy itself, and only the string's
         // own loss (air and internal friction) belongs in the constant. 0.12 /s is an estimate.
-        s.sigma0 = 0.12 * o.string_loss;
-        s.sigma1 = b3 * s.tension / s.rho_a * o.string_loss;
+        let wire_loss = o.string_loss * (1.0 + uneven(12, key, 0.06));
+        s.sigma0 = 0.12 * wire_loss;
+        s.sigma1 = b3 * s.tension / s.rho_a * wire_loss;
 
         let bp = bridge_point(key);
         let mut strings = Vec::new();
@@ -841,12 +886,12 @@ pub fn make_grand(o: &GrandOptions) -> PianoDesign {
             midi: key_to_midi(key),
             strings,
             duplex,
-            strike_ratio: (if key <= 50 { 0.12 } else { lerp(0.12, 0.075, (key - 50) as f64 / 38.0) }) * o.strike_position,
-            hammer_mass: per_string_mass * count as f64 * o.hammer_mass,
+            strike_ratio: (if key <= 50 { 0.12 } else { lerp(0.12, 0.075, (key - 50) as f64 / 38.0) }) * o.strike_position * (1.0 + uneven(13, key, 0.02)),
+            hammer_mass: per_string_mass * count as f64 * o.hammer_mass * (1.0 + uneven(14, key, 0.015)),
             // Progressive concert-grand felt hardening: velvety warm pp blooming cleanly into bright ff.
-            hammer_k: anchors(key, 1.1e9f64.ln(), 2.6e10f64.ln(), 3.2e11f64.ln()).exp() * o.hammer_hardness,
+            hammer_k: anchors(key, 1.1e9f64.ln(), 2.6e10f64.ln(), 3.2e11f64.ln()).exp() * o.hammer_hardness * uneven(15, key, 0.09).exp(),
             hammer_p: anchors(key, 2.45, 2.80, 3.20).clamp(2.4, 3.25),
-            hammer_mu: 0.078 * o.felt_damping,
+            hammer_mu: 0.078 * o.felt_damping * (1.0 + uneven(16, key, 0.10)),
             shank_share: 0.2,
             shank_hz: o.shank_hz,
             shank_loss: 0.05,
@@ -887,6 +932,8 @@ pub fn make_grand(o: &GrandOptions) -> PianoDesign {
         mechanism_noise: o.mechanism_noise,
         action,
         damper_strength: o.damper_strength,
+        irregularity: o.irregularity,
+        serial: o.serial,
         notes,
         ears,
         room,

@@ -1067,16 +1067,18 @@ mod tests {
         let base_d = make_grand(&base_opts);
         let plate = Plate::new(&base_d.board, &[], 1.0 / fs, 1.5).unwrap();
         let base_rad = Radiation::new(&plate, &base_d, fs);
-        for (shape, slope) in [
-            (1.0, 0.0),
-            (2.0, 0.0),
-            (3.0, 0.0),
-            (0.0, 8.0),
-            (1.0, 6.0),
-            (3.0, -7.0),
+        for (shape, slope, splay) in [
+            (0.0, 0.0, 0.24),
+            (0.0, 0.0, -0.08),
+            (1.0, 0.0, 0.0),
+            (0.0, 8.0, 0.0),
+            (0.0, 6.0, 0.24),
+            (1.0, -7.0, 0.1),
         ] {
             let mut o = base_opts;
             o.room_shape = shape;
+            o.wall_splay = splay;
+            o.wall_skew = if splay < 0.0 { 0.20 } else { 0.0 };
             o.ceiling_slope_deg = slope;
             let d = make_grand(&o);
             let (vol, surf) = room_geometry_metrics(&d.room);

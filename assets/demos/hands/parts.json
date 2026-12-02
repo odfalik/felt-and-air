@@ -1,0 +1,13 @@
+[
+  {
+    "source_sha256": "e633bcddfd07c599734fde005ffcca3e7facd2fcb740311e4410896fba869209",
+    "channels": 65535,
+    "note_count": 103,
+    "hand_by_note_id": "1111111111111111112112121211212121121211112111111111111111121112121211212121121211121111121111211112111",
+    "annotator": "claude-bridge/claude-sonnet-4-6",
+    "thinking": "low",
+    "id_order": "zero-based note-on order before flight lead, stable tick then track/file order after channel selection",
+    "limitations": "Estimated performance hands, not verified fingering; 0 = unknown.",
+    "attacks_sha256": "98bbdb0a6f2d010495c158c35fa8a70fc198845aa47f9b682f82d114efff27f3"
+  }
+]
